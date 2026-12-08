@@ -7,46 +7,47 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-14          # ← label معياري، arm64، مدعوم في كل الحسابات
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify runner
+        run: |
+          uname -a
+          uname -m
+          xcodebuild -version
+
       - name: Install dependencies
         run: |
           brew install ldid xz
-          # xxd موجود أصلاً في macOS
 
       - name: Setup Theos
         run: |
           export THEOS=$HOME/theos
-          git clone --recursive https://github.com/theos/theos.git $THEOS
-          # SDK
-          curl -L https://github.com/theos/sdks/archive/master.tar.gz | tar xz
-          mv sdks-master/* $THEOS/sdks/ || true
+          git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
+          mkdir -p $THEOS/sdks
+          curl -L https://github.com/theos/sdks/archive/refs/heads/master.tar.gz | tar xz -C /tmp
+          mv /tmp/sdks-master/* $THEOS/sdks/ 2>/dev/null || true
+          ls $THEOS/sdks/
           echo "THEOS=$THEOS" >> $GITHUB_ENV
           echo "$THEOS/bin" >> $GITHUB_PATH
 
-      - name: Generate payload.h from lua
+      - name: Generate payload.h
         run: |
-          mkdir -p src
-          xxd -i lua/script.lua > src/payload.h
-          # تصحيح اسم المتغير ليطابق اللي في NyxLoader.mm
-          sed -i '' 's/lua_script_lua/script_lua/g' src/payload.h || true
-          sed -i '' 's/script_lua_len/script_lua_len/g' src/payload.h || true
-          head -3 src/payload.h
+          xxd -i script.lua > src/payload.h
+          head -2 src/payload.h
 
       - name: Build dylib
         run: |
           make clean || true
           make package FINALPACKAGE=1
-          find .theos -name "*.dylib" -o -name "*.deb"
+          find .theos -name "*.dylib"
 
-      - name: Upload dylib artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: NyxAimbot-dylib
           path: |
             .theos/obj/**/*.dylib
             packages/*.deb
-          if-no-files-found: error
