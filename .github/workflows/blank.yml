@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest          # ← Linux، ما فيه طابور macOS
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -15,6 +15,16 @@ jobs:
         uses: Randomblock1/theos-action@v1
         with:
           theos-dir: 'theos'
+
+      - name: Ensure sdks directory exists
+        run: |
+          mkdir -p theos/sdks
+
+      - name: Download SDKs manually
+        run: |
+          curl -L https://github.com/theos/sdks/archive/refs/heads/master.tar.gz | tar xz -C /tmp
+          mv /tmp/sdks-master/* theos/sdks/ 2>/dev/null || true
+          ls theos/sdks/
 
       - name: Generate payload.h
         run: |
