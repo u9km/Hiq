@@ -14,9 +14,6 @@ OUT   := $(HERE)/MeemoApp_vA1.dylib
 
 SDK   ?= /tmp/theos-sdks/iPhoneOS16.5.sdk
 LUA   ?= /tmp/lua-5.4.6
-
-# FIX: LD is reserved by make (defaults to "ld").
-# Rename to LD64 to avoid the built-in.
 LD64  ?= /tmp/lld-ext/ld64.lld
 
 ZIG ?= $(shell command -v zig 2>/dev/null)
@@ -42,15 +39,18 @@ CFLAGS := -target aarch64-ios \
           -I$(SRC) -I$(LUA)/src \
           -x objective-c -c
 
+# Env file populated by setup-lld for LD_LIBRARY_PATH
+LD_ENV := /tmp/lld-ext/env.sh
+
 .PHONY: all clean setup check \
         setup-zig setup-sdk setup-lld setup-lua
 
 all: $(OUT)
 
+# ==================================================================
 setup-zig:
 	@if [ -z "$(ZIG)" ] || [ ! -x "$(ZIG)" ]; then \
-	    echo "ERROR: zig not found in PATH"; \
-	    exit 1; \
+	    echo "ERROR: zig not found in PATH"; exit 1; \
 	fi
 	@echo "[check] zig: $(ZIG) (v$$($(ZIG) version))"
 
@@ -67,35 +67,71 @@ setup-sdk:
 	@test -d "$(SDK)" || { echo "ERROR: SDK missing"; exit 1; }
 	@echo "[check] SDK: $(SDK)"
 
+# ══════════════════════════════════════════════════════════════════
+# 3-tier lld install: apt → manual+libllvm → manual+dispatcher
+# ══════════════════════════════════════════════════════════════════
 setup-lld:
-	@if [ ! -x "$(LD64)" ]; then \
-	    echo "[setup] downloading lld"; \
-	    rm -rf /tmp/lld-ext /tmp/lld-*.deb; \
-	    mkdir -p /tmp/lld-ext; \
-	    cd /tmp; \
-	    DL_PKG=""; \
-	    for pkg in lld-19 lld-18 lld-17 lld; do \
-	        if apt-get download $$pkg >/dev/null 2>&1; then \
-	            DL_PKG=$$pkg; echo "  got: $$pkg"; break; \
+	@rm -f $(LD_ENV)
+	@if ! { [ -f $(LD_ENV) ] && . $(LD_ENV) && "$(LD64)" --version >/dev/null 2>&1; }; then \
+	    echo "[setup] installing lld"; \
+	    \
+	    # ── Tier 1: apt install (auto-resolves libLLVM dep) ── \
+	    APT_OK=""; \
+	    for pkg in lld lld-19 lld-18 lld-17 lld-16; do \
+	        if sudo apt-get install -y -q "$$pkg" >/dev/null 2>&1; then \
+	            APT_OK=$$pkg; echo "  apt: $$pkg installed"; break; \
 	        fi; \
 	    done; \
-	    [ -n "$$DL_PKG" ] || { echo "ERROR: no lld package"; exit 1; }; \
-	    for f in /tmp/$$DL_PKG*.deb; do \
-	        [ -f "$$f" ] && dpkg-deb -x "$$f" /tmp/lld-ext; \
-	    done; \
-	    LD64_FOUND=$$(find /tmp/lld-ext -name "ld64.lld" 2>/dev/null | head -1); \
-	    if [ -z "$$LD64_FOUND" ]; then \
-	        LLD_DISP=$$(find /tmp/lld-ext -name "lld" -type f 2>/dev/null | head -1); \
-	        [ -n "$$LLD_DISP" ] || { echo "ERROR: no lld binary"; exit 1; }; \
-	        LD64_FOUND="$${LLD_DISP%/*}/ld64.lld"; \
-	        ln -sf "$$LLD_DISP" "$$LD64_FOUND"; \
+	    \
+	    # ── Tier 2: manual extract lld + libllvm + set LD_LIBRARY_PATH ── \
+	    if [ -z "$$APT_OK" ]; then \
+	        echo "  apt unavailable, extracting manually"; \
+	        rm -rf /tmp/lld-ext /tmp/lld-*.deb /tmp/libllvm*.deb; \
+	        mkdir -p /tmp/lld-ext; \
+	        cd /tmp; \
+	        LLD_PKG=""; \
+	        for pkg in lld-19 lld-18 lld-17 lld-16 lld; do \
+	            if apt-get download "$$pkg" >/dev/null 2>&1; then \
+	                LLD_PKG=$$pkg; echo "  lld: $$pkg"; break; \
+	            fi; \
+	        done; \
+	        LLVM_PKG=""; \
+	        for pkg in libllvm19 libllvm18 libllvm17 libllvm16 libllvm; do \
+	            if apt-get download "$$pkg" >/dev/null 2>&1; then \
+	                LLVM_PKG=$$pkg; echo "  llvm: $$pkg"; break; \
+	            fi; \
+	        done; \
+	        for f in /tmp/lld-*.deb /tmp/libllvm*.deb; do \
+	            [ -f "$$f" ] && dpkg-deb -x "$$f" /tmp/lld-ext; \
+	        done; \
 	    fi; \
-	    ln -sf "$$LD64_FOUND" "$(LD64)"; \
-	    echo "  linked: $(LD64) -> $$LD64_FOUND"; \
+	    \
+	    # ── Locate ld64.lld (system or extracted) ── \
+	    LD64_BIN=$$(find /usr/lib/llvm-*/bin /tmp/lld-ext -name "ld64.lld" 2>/dev/null | head -1); \
+	    if [ -z "$$LD64_BIN" ]; then \
+	        LLD_BIN=$$(find /usr/lib/llvm-*/bin /tmp/lld-ext -name "lld" -type f 2>/dev/null | head -1); \
+	        [ -n "$$LLD_BIN" ] || { echo "ERROR: no lld binary found anywhere"; exit 1; }; \
+	        LD64_BIN="$${LLD_BIN%/*}/ld64.lld"; \
+	        ln -sf "$$LLD_BIN" "$$LD64_BIN"; \
+	        echo "  dispatcher: $$LD64_BIN -> $$LLD_BIN"; \
+	    fi; \
+	    \
+	    # ── Prepare libLLVM path ── \
+	    LLVM_LIB=$$(find /tmp/lld-ext /usr/lib -name "libLLVM*.so*" 2>/dev/null | head -1); \
+	    if [ -n "$$LLVM_LIB" ]; then \
+	        echo "  libLLVM: $$LLVM_LIB"; \
+	        mkdir -p "$$(dirname $(LD_ENV))"; \
+	        echo "export LD_LIBRARY_PATH=\"$${LLVM_LIB%/*}:\$$LD_LIBRARY_PATH\"" > $(LD_ENV); \
+	    fi; \
+	    \
+	    mkdir -p "$$(dirname "$(LD64)")"; \
+	    ln -sf "$$LD64_BIN" "$(LD64)"; \
+	    echo "  linked: $(LD64) -> $$LD64_BIN"; \
 	fi
-	@test -x "$(LD64)" || { echo "ERROR: $(LD64) missing"; exit 1; }
 	@echo "[check] ld64.lld: $(LD64)"
-	@$(LD64) --version 2>&1 | head -1
+	@if [ -f $(LD_ENV) ]; then . $(LD_ENV); fi; \
+	 "$(LD64)" --version 2>&1 | head -1 || \
+	 { echo "ERROR: ld64.lld still broken"; exit 1; }
 
 setup-lua:
 	@if [ ! -d "$(LUA)" ]; then \
@@ -152,13 +188,17 @@ $(WORK)/%.o: $(SRC)/%.mm $(SRC)/payload.h | setup-zig setup-sdk setup-lua $(WORK
 	    || { printf "FAILED\n"; head -40 $(WORK)/$*.err; exit 1; }
 	@printf "ok\n"
 
+# ══════════════════════════════════════════════════════════════════
+# Link — uses LD_LIBRARY_PATH env if extracted lld needs it
+# ══════════════════════════════════════════════════════════════════
 $(OUT): $(ALL_OBJS) | setup-lld
 	@echo ""
 	@echo "═══════════════════════════════════════════════════════════"
 	@echo " LINK   $(notdir $@)"
 	@echo "═══════════════════════════════════════════════════════════"
 	@rm -f $@
-	@$(LD64) -dylib -arch arm64 -platform_version ios 14.0 16.5 \
+	@if [ -f $(LD_ENV) ]; then . $(LD_ENV); fi; \
+	 "$(LD64)" -dylib -arch arm64 -platform_version ios 14.0 16.5 \
 	       -undefined dynamic_lookup -x -adhoc_codesign \
 	       -install_name @executable_path/Frameworks/MeemoApp.dylib \
 	       -o $@ $(ALL_OBJS) 2>$(WORK)/link.err \
