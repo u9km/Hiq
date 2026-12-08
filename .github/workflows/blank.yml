@@ -11,20 +11,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Theos
-        uses: Randomblock1/theos-action@v1
-        with:
-          theos-dir: 'theos'
-
-      - name: Ensure sdks directory exists
+      - name: Install build deps
         run: |
-          mkdir -p theos/sdks
+          sudo apt-get update
+          sudo apt-get install -y \
+            git curl xz-utils make clang lld \
+            libtinfo5 libncurses5 \
+            fakeroot dpkg-dev
 
-      - name: Download SDKs manually
+      - name: Setup Theos manually
         run: |
-          curl -L https://github.com/theos/sdks/archive/refs/heads/master.tar.gz | tar xz -C /tmp
-          mv /tmp/sdks-master/* theos/sdks/ 2>/dev/null || true
-          ls theos/sdks/
+          git clone --recursive --depth 1 https://github.com/theos/theos.git $HOME/theos
+          mkdir -p $HOME/theos/sdks
+          curl -L https://github.com/theos/sdks/archive/refs/heads/master.tar.gz -o /tmp/sdks.tgz
+          tar xzf /tmp/sdks.tgz -C /tmp/
+          mv /tmp/sdks-master/* $HOME/theos/sdks/
+          ls $HOME/theos/sdks/
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+          echo "$HOME/theos/bin" >> $GITHUB_PATH
 
       - name: Generate payload.h
         run: |
@@ -34,8 +38,6 @@ jobs:
 
       - name: Build
         run: |
-          export THEOS=${{ github.workspace }}/theos
-          export PATH=$THEOS/bin:$PATH
           make clean || true
           make package FINALPACKAGE=1
           find .theos -name "*.dylib"
