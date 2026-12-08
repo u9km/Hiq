@@ -34,10 +34,10 @@ jobs:
           printf -- '--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios, arm64e-ios ]\ninstall-name: /Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate\nexports:\n  - targets: [ arm64-ios, arm64e-ios ]\n    symbols: [ _MSHookFunction ]\n...\n' > "$THEOS/lib/libsubstrate.tbd"
           cp "$THEOS/lib/libsubstrate.tbd" "$THEOS/lib/iphone/rootless/libsubstrate.tbd"
 
-      - name: Extract SDK and PUBGM Headers
+      - name: Extract SDK and Auto-Fix Prefix
         run: |
           rm -rf /tmp/sdk_extract src/SDK
-          mkdir -p /tmp/sdk_extract
+          mkdir -p /tmp/sdk_extract src/SDK
           unzip -q sdk.zip -d /tmp/sdk_extract
 
           IOS_SDK=$(find /tmp/sdk_extract -maxdepth 4 -type d -name "iPhoneOS*.sdk" | head -n 1)
@@ -48,16 +48,14 @@ jobs:
             cp -R "$XCODE_SDK" "$THEOS/sdks/"
           fi
 
-          HDR=$(find . /tmp/sdk_extract -maxdepth 5 -type f -name "PUBGM_Basic.hpp" | head -n 1)
-          if [ -z "$HDR" ]; then
-            echo "PUBGM_Basic.hpp not found! Contents of sdk.zip:"
-            unzip -l sdk.zip | head -n 40
-            exit 1
-          fi
+          HDR=$(find /tmp/sdk_extract -type f \( -name "*Basic.hpp" -o -name "*Engine_classes.hpp" \) | head -n 1)
+          test -n "$HDR" || (echo "No SDK headers found in sdk.zip" && exit 1)
           HDR_DIR=$(dirname "$HDR")
-          echo "Found PUBGM headers in: $HDR_DIR"
-          mkdir -p src/SDK
-          cp -R "$HDR_DIR"/* src/SDK/
+          echo "Found SDK headers in: $HDR_DIR"
+          cp -R "$HDR_DIR"/. src/SDK/
+
+          python3 -c 'import pathlib; d=pathlib.Path("src/SDK"); f=next(d.glob("*Basic.hpp"),None) or next(d.glob("*Engine_classes.hpp"),None); pref=f.name.replace("Basic.hpp","").replace("Engine_classes.hpp","") if f else None; print("Detected SDK prefix:", repr(pref)); p=pathlib.Path("src/SDK_NYX.hpp"); (pref is not None and not (d/"PUBGM_Basic.hpp").exists()) and p.write_text(p.read_text(errors="ignore").replace("SDK/PUBGM_", "SDK/" + pref))'
+          grep -n '#include' src/SDK_NYX.hpp || true
 
       - name: Sync Lua and Makefile
         run: |
