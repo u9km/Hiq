@@ -12,9 +12,11 @@ jobs:
     timeout-minutes: 40
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
@@ -23,56 +25,98 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q \
             make git curl wget unzip xxd dpkg-dev \
-            build-essential libssl-dev
+            build-essential libssl-dev libplist-dev
 
       - name: Install zig 0.13.0
         run: |
           set -e
           pip install -q ziglang==0.13.0
           ZIG=$(python3 -c "import ziglang,os;print(os.path.join(os.path.dirname(ziglang.__file__),'zig'))")
+          test -x "$ZIG" || { echo "ERROR: zig binary not found"; exit 1; }
           sudo ln -sf "$ZIG" /usr/local/bin/zig
           zig version
 
-      - name: Install lld
+      - name: Install lld + ldid
         run: |
+          # lld (linker)
           sudo apt-get install -y lld 2>/dev/null || \
             sudo apt-get install -y lld-18 2>/dev/null || \
             sudo apt-get install -y lld-19 2>/dev/null || \
-            echo "will extract manually"
+            echo "will extract lld manually in Makefile"
+          ls /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null || true
 
-      - name: Verify sdk.zip in repo
+          # ldid (signer) — from source if no apt package
+          if command -v ldid >/dev/null 2>&1; then
+            echo "ldid already installed: $(command -v ldid)"
+          else
+            echo "building ldid from source..."
+            git clone --depth 1 https://github.com/ProcursusTeam/ldid /tmp/ldid-src
+            cd /tmp/ldid-src
+            make CXX=clang++ CC=clang
+            sudo cp ldid /usr/local/bin/ldid
+            sudo chmod +x /usr/local/bin/ldid
+            cd -
+          fi
+          ldid -h | head -3
+
+      - name: Debug repo contents
         run: |
-          test -f sdk.zip || { echo "ERROR: sdk.zip missing at repo root"; ls -la; exit 1; }
-          echo "sdk.zip: $(ls -lh sdk.zip | awk '{print $5}')"
-          unzip -l sdk.zip | head -20
+          echo "=== repo root ==="
+          ls -la
           echo ""
-          echo "Total files: $(unzip -l sdk.zip | tail -1 | awk '{print $2}')"
+          echo "=== src/ ==="
+          ls -la src/ 2>/dev/null || { echo "ERROR: src/ missing"; exit 1; }
+          echo ""
+          echo "=== expected files ==="
+          for f in main.c menu.h menu.mm nyxlog.h nyxlog.mm sdk_impl.c \
+                   SDK_NYX.hpp bindings.c types.c types.h widgets.c widgets.h \
+                   overlay.mm stubs.c; do
+            if [ -f "src/$f" ]; then
+              printf "  ✓ %s (%s bytes)\n" "$f" "$(wc -c < src/$f)"
+            else
+              printf "  ✗ %s MISSING\n" "$f"
+            fi
+          done
+          echo ""
+          echo "=== sdk zip ==="
+          for cand in sdk.zip SDK.zip Sdk.zip SDK.ZIP; do
+            [ -f "$cand" ] && echo "  found: $cand ($(ls -lh $cand | awk '{print $5}'))"
+          done
 
       - name: Extract SDK
         run: |
           set -e
+          SDK_ZIP=""
+          for cand in sdk.zip SDK.zip Sdk.zip SDK.ZIP; do
+            if [ -f "$cand" ]; then SDK_ZIP="$cand"; break; fi
+          done
+          test -n "$SDK_ZIP" || { echo "ERROR: no sdk zip found"; ls -la; exit 1; }
+          echo "Found: $SDK_ZIP ($(ls -lh $SDK_ZIP | awk '{print $5}'))"
+
+          rm -rf vendor/sdk
           mkdir -p vendor/sdk
-          unzip -qo sdk.zip -d vendor/sdk/
-          
-          # If zip has SDK/ prefix, flatten it
+          unzip -qo "$SDK_ZIP" -d vendor/sdk/
+
+          # Flatten SDK/ prefix if present (handle hidden files too)
           if [ -d vendor/sdk/SDK ]; then
             echo "Flattening SDK/ prefix"
-            mv vendor/sdk/SDK/* vendor/sdk/
-            rmdir vendor/sdk/SDK
+            cp -a vendor/sdk/SDK/. vendor/sdk/
+            rm -rf vendor/sdk/SDK
           fi
-          
+
           echo "=== extracted ==="
           du -sh vendor/sdk/
-          ls vendor/sdk/*.hpp | wc -l
-          
-          # verify critical files
+          echo "hpp files: $(ls vendor/sdk/*.hpp 2>/dev/null | wc -l)"
+
+          # Verify critical files
           for f in LUCFER-XO_Basic.hpp LUCFER-XO_Basic_classes.hpp \
                    LUCFER-XO_CoreUObject_classes.hpp \
                    LUCFER-XO_Engine_classes.hpp \
                    LUCFER-XO_ShadowTrackerExtra_classes.hpp; do
-            test -f "vendor/sdk/$f" || { echo "MISSING: $f"; exit 1; }
-            echo "  ✓ $f ($(wc -l < vendor/sdk/$f) lines)"
+            test -f "vendor/sdk/$f" || { echo "MISSING: $f"; ls vendor/sdk/ | head -20; exit 1; }
+            echo "  ✓ $f"
           done
+          echo "✓ SDK ready"
 
       - name: Cache iOS SDK
         uses: actions/cache@v4
@@ -91,16 +135,21 @@ jobs:
           test -f script.lua || { echo "ERROR: script.lua missing"; exit 1; }
           echo "script.lua: $(wc -c < script.lua) bytes"
 
-      - name: Build
-        run: make -j$(nproc)
+      - name: make check
+        run: make check
+
+      - name: make build
+        run: make -j$(nproc) build
 
       - name: Verify dylib
         run: |
           set -e
           DYLIB=MeemoApp_vA1.dylib
-          test -f "$DYLIB"
+          test -f "$DYLIB" || { echo "ERROR: $DYLIB not produced"; ls -la; exit 1; }
           file "$DYLIB"
           ls -lh "$DYLIB"
+
+          # Mach-O magic + arch check
           python3 - <<'EOF'
           import struct
           with open('MeemoApp_vA1.dylib','rb') as f: data = f.read()
@@ -109,10 +158,22 @@ jobs:
           assert cputype == 0x0100000c, f'not arm64: 0x{cputype:08x}'
           assert filetype == 6, f'not dylib: {filetype}'
           assert len(data) > 100000, f'too small: {len(data)}'
-          print(f'✓ valid arm64 dylib ({len(data)} bytes)')
+
+          # LC_CODE_SIGNATURE check
+          pos = 32
+          found_sig = False
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack('<II', data[pos:pos+8])
+              if cmd == 0x1d:
+                  found_sig = True
+                  break
+              pos += cmdsize
+          assert found_sig, 'LC_CODE_SIGNATURE missing'
+          print(f'✓ valid arm64 dylib with signature ({len(data)} bytes)')
           EOF
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
           name: NyxAimbot-ModeA
           path: MeemoApp_vA1.dylib
