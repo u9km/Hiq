@@ -1,9 +1,10 @@
-// src/bindings.c — Safe Lua 5.4 <-> SDK C ABI bindings
+// src/bindings.c — Safe Lua 5.4 <-> SDK C ABI bindings + Custom Module Searcher
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
 #include "types.h"
 #include "widgets.h"
+#include "nyxlog.h"
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
@@ -106,7 +107,6 @@ static int actor_get_team(lua_State* L) {
         lua_pushinteger(L, -1);
         return 1;
     }
-    // TeamID requires game-specific offset/ProcessEvent in sdk_impl.c
     lua_pushinteger(L, 0);
     return 1;
 }
@@ -149,7 +149,6 @@ static int actor_distance(lua_State* L) {
     float dx = la[0] - lb[0];
     float dy = la[1] - lb[1];
     float dz = la[2] - lb[2];
-    // UE4 GetDistanceTo returns centimeters (raw Unreal units)
     lua_pushnumber(L, (lua_Number)sqrtf(dx * dx + dy * dy + dz * dz));
     return 1;
 }
@@ -253,7 +252,6 @@ static int check_obj_valid(lua_State* L, int idx) {
 }
 
 static int pick_arg_index(lua_State* L) {
-    // Supports both Module.Func(arg) and Module:Func(arg)
     return (lua_gettop(L) >= 2 && lua_istable(L, 1)) ? 2 : 1;
 }
 
@@ -319,6 +317,57 @@ static int l_gpd_pc(lua_State* L) {
 static int l_get_world(lua_State* L) {
     push_actor(L, sdk_get_world());
     return 1;
+}
+
+// ══════════════════════════════════════════════════════════════════
+// Custom Lua 5.4 Module Searcher (resolves require("A.B.ModName"))
+// ══════════════════════════════════════════════════════════════════
+static int nyx_module_loader(lua_State* L) {
+    // Arg 1 = modname, Arg 2 = resolved module table passed as loader_data
+    lua_pushvalue(L, 2);
+    return 1;
+}
+
+static int nyx_fallback_searcher(lua_State* L) {
+    const char* modname = luaL_checkstring(L, 1);
+
+    // Extract short global name after last '.' or '/' (e.g. "GameplayData")
+    const char* dot   = strrchr(modname, '.');
+    const char* slash = strrchr(modname, '/');
+    const char* shortname = modname;
+    if (dot && dot + 1 > shortname)     shortname = dot + 1;
+    if (slash && slash + 1 > shortname) shortname = slash + 1;
+
+    lua_getglobal(L, shortname);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        NyxLog("[require] stub module: %s -> _G.%s", modname, shortname);
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_setglobal(L, shortname);
+    }
+
+    // Return (loader_fn, module_table)
+    lua_pushcfunction(L, nyx_module_loader);
+    lua_insert(L, -2);
+    return 2;
+}
+
+static void register_module_searcher(lua_State* L) {
+    lua_getglobal(L, "package");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        return;
+    }
+
+    // Append nyx_fallback_searcher to package.searchers
+    lua_getfield(L, -1, "searchers");
+    if (lua_istable(L, -1)) {
+        lua_Integer nextIdx = (lua_Integer)lua_rawlen(L, -1) + 1;
+        lua_pushcfunction(L, nyx_fallback_searcher);
+        lua_rawseti(L, -2, nextIdx);
+    }
+    lua_pop(L, 2); // pop searchers & package
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -425,4 +474,7 @@ void bindings_register(lua_State* L) {
     lua_newtable(L); lua_setglobal(L, "CDataTable");
 
     lua_pushinteger(L, 1); lua_setglobal(L, "EVENTTYPE_INGAME_NORMAL");
+
+    // Enable automatic resolution of GameLua.* require() calls
+    register_module_searcher(L);
 }
