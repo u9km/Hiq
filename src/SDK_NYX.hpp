@@ -11,12 +11,6 @@
 
 // Core system (UObject, TArray, FName, TUObjectArray, FNamePool)
 #include "LUCFER-XO_Basic.hpp"
-#if __has_include("LUCFER-XO_Basic_structs.hpp")
-#include "LUCFER-XO_Basic_structs.hpp"
-#endif
-#if __has_include("LUCFER-XO_Basic_classes.hpp")
-#include "LUCFER-XO_Basic_classes.hpp"
-#endif
 
 // Object system (UClass, UFunction, UStruct, UProperty)
 #include "LUCFER-XO_CoreUObject_structs.hpp"
