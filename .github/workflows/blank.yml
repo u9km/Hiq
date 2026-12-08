@@ -5,10 +5,6 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   THEOS: /tmp/theos
   TWEAK_NAME: NYXRuntime
@@ -38,20 +34,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/theos
-          key: theos-linux-ios-v2
+          key: theos-linux-ios-v3
 
-      - name: Setup Theos, Modern Toolchain & iOS SDKs
+      - name: Setup Theos, Modern Toolchain & iOS 16.5 SDK
         run: |
           if [ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ]; then
-            rm -rf "$THEOS" /tmp/theos-sdks
-            git clone --depth=1 --recursive https://github.com/theos/theos.git "$THEOS"
-
+            rm -rf "$THEOS"
+            git clone --depth=1 --shallow-submodules --recursive https://github.com/theos/theos.git "$THEOS"
             mkdir -p "$THEOS/sdks" "$THEOS/toolchain" "$THEOS/include" "$THEOS/lib"
 
-            git clone --depth=1 https://github.com/theos/sdks.git /tmp/theos-sdks
-            cp -R /tmp/theos-sdks/*.sdk "$THEOS/sdks/"
-            rm -rf /tmp/theos-sdks
-
+            curl -fsSL "https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz" | tar -xJ -C "$THEOS/sdks/"
             curl -fsSL "https://github.com/kabiroberai/swift-toolchain-linux/releases/download/v2.3.0/swift-5.8-ubuntu20.04.tar.xz" | tar -xJ -C "$THEOS/toolchain/"
           fi
 
@@ -72,7 +64,7 @@ jobs:
 
       - name: Sync script.lua and Generate Jailed Makefile
         run: |
-          python3 -c 'import pathlib,sys; p=pathlib.Path("src/main.mm"); s=pathlib.Path("script.lua"); t=p.read_text(); a="R\"NYX_LUA(\n"; b="\n)NYX_LUA\";"; i=t.find(a); j=t.find(b,i); assert i!=-1 and j!=-1, "NYX_LUA marker missing in src/main.mm"; lua=s.read_text(errors="ignore"); p.write_text(t[:i+len(a)]+lua+t[j:]); print("Embedded script.lua bytes:", len(lua))'
+          python3 -c 'import pathlib; p=pathlib.Path("src/main.mm"); s=pathlib.Path("script.lua"); t=p.read_text(); a="R\"NYX_LUA(\n"; b="\n)NYX_LUA\";"; i=t.find(a); j=t.find(b,i); assert i!=-1 and j!=-1, "NYX_LUA marker missing in src/main.mm"; lua=s.read_text(errors="ignore"); p.write_text(t[:i+len(a)]+lua+t[j:]); print("Embedded script.lua bytes:", len(lua))'
           printf 'GO_EASY_ON_ME = 1\nTARGET := iphone:clang:latest:14.0\nARCHS := arm64\ninclude $(THEOS)/makefiles/common.mk\nLIBRARY_NAME := NYXRuntime\nNYXRuntime_FILES := src/main.mm src/sdk_impl.c\nNYXRuntime_INSTALL_PATH := @rpath\nNYXRuntime_CFLAGS := -fno-modules -fobjc-arc -std=c++17 -x objective-c++ -O2 -fvisibility=hidden -I. -Isrc -isystem src/SDK -Wno-error -Wno-unused-private-field -Wno-unused-function -Wno-deprecated-declarations\nNYXRuntime_CCFLAGS := -fno-modules -std=c++17 -O2 -fvisibility=hidden -I. -Isrc -isystem src/SDK -Wno-error -Wno-unused-private-field\nNYXRuntime_OBJCCFLAGS := -fno-modules -fobjc-arc -std=c++17 -O2 -fvisibility=hidden -I. -Isrc -isystem src/SDK -Wno-error -Wno-unused-private-field -Wno-unused-function -Wno-deprecated-declarations\nNYXRuntime_FRAMEWORKS := Foundation\nNYXRuntime_LDFLAGS := -Wl,-dead_strip -Wl,-install_name,@rpath/NYXRuntime.dylib\ninclude $(THEOS_MAKE_PATH)/library.mk\n' > Makefile
 
       - name: Build Jailed arm64 Dylib
