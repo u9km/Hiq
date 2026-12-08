@@ -1,4 +1,4 @@
-// src/bindings.c — Complete Lua 5.4 <-> SDK & UIKit UMG Canvas Bridge
+// src/bindings.c — Complete Lua 5.4 <-> SDK & UIKit UMG Canvas Bridge (60Hz + Exact Pivot)
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
@@ -39,9 +39,6 @@ extern "C" {
 #define MT_ACTOR "Actor"
 #define MT_PC    "PlayerController"
 
-// ══════════════════════════════════════════════════════════════════
-// Userdata Helpers
-// ══════════════════════════════════════════════════════════════════
 typedef struct {
     void* ptr;
 } ActorUD;
@@ -56,10 +53,7 @@ static void* get_obj_ptr(lua_State* L, int idx) {
 }
 
 static void push_actor(lua_State* L, void* obj) {
-    if (!obj) {
-        lua_pushnil(L);
-        return;
-    }
+    if (!obj) { lua_pushnil(L); return; }
     ActorUD* ud = (ActorUD*)lua_newuserdata(L, sizeof(ActorUD));
     ud->ptr = obj;
     luaL_getmetatable(L, MT_ACTOR);
@@ -67,10 +61,7 @@ static void push_actor(lua_State* L, void* obj) {
 }
 
 static void push_pc(lua_State* L, void* obj) {
-    if (!obj) {
-        lua_pushnil(L);
-        return;
-    }
+    if (!obj) { lua_pushnil(L); return; }
     ActorUD* ud = (ActorUD*)lua_newuserdata(L, sizeof(ActorUD));
     ud->ptr = obj;
     luaL_getmetatable(L, MT_PC);
@@ -106,7 +97,7 @@ static int read_vec3_arg(lua_State* L, int idx, float out[3]) {
 }
 
 // ══════════════════════════════════════════════════════════════════
-// Native UMG Bridge (connects Lua CGame:NewObjectFromPath to overlay.mm)
+// Native UMG Bridge
 // ══════════════════════════════════════════════════════════════════
 static int l_native_widget_new(lua_State* L) {
     const char* clsPath = luaL_optstring(L, 1, "");
@@ -118,18 +109,19 @@ static int l_native_widget_new(lua_State* L) {
 
     if (strstr(clsPath, "CanvasPanel")) {
         w->type = W_CANVAS;
+        w->a = 0.0f; // CanvasPanel is an invisible layout container (prevents white box!)
     } else if (strstr(clsPath, "TextBlock")) {
         w->type = W_TEXTTBLOCK;
+        w->r = 1.0f; w->g = 1.0f; w->b = 1.0f; w->a = 1.0f;
+        w->w = 220.0f; w->h = 22.0f;
     } else if (strstr(clsPath, "Image")) {
         w->type = W_IMAGE;
+        w->r = 1.0f; w->g = 1.0f; w->b = 1.0f; w->a = 0.0f;
     } else {
         w->type = W_BORDER;
+        w->r = 1.0f; w->g = 1.0f; w->b = 1.0f; w->a = 1.0f;
     }
 
-    w->r = 1.0f;
-    w->g = 1.0f;
-    w->b = 1.0f;
-    w->a = 1.0f;
     w->visible = 1;
     w->text[0] = '\0';
 
@@ -142,23 +134,62 @@ static int l_native_widget_sync(lua_State* L) {
     Widget* w = (Widget*)lua_touserdata(L, 1);
     if (!w) return 0;
 
-    w->x       = (float)luaL_optnumber(L, 2, 0.0);
-    w->y       = (float)luaL_optnumber(L, 3, 0.0);
-    w->w       = (float)luaL_optnumber(L, 4, 0.0);
-    w->h       = (float)luaL_optnumber(L, 5, 0.0);
-    w->r       = (float)luaL_optnumber(L, 6, 1.0);
-    w->g       = (float)luaL_optnumber(L, 7, 1.0);
-    w->b       = (float)luaL_optnumber(L, 8, 1.0);
-    w->a       = (float)luaL_optnumber(L, 9, 1.0);
-    w->angle   = (float)luaL_optnumber(L, 10, 0.0);
-    w->visible = (int)luaL_optinteger(L, 11, 1);
+    float nx     = (float)luaL_optnumber(L, 2, 0.0);
+    float ny     = (float)luaL_optnumber(L, 3, 0.0);
+    float nw     = (float)luaL_optnumber(L, 4, 0.0);
+    float nh     = (float)luaL_optnumber(L, 5, 0.0);
+    float nr     = (float)luaL_optnumber(L, 6, 1.0);
+    float ng     = (float)luaL_optnumber(L, 7, 1.0);
+    float nb     = (float)luaL_optnumber(L, 8, 1.0);
+    float na     = (float)luaL_optnumber(L, 9, 1.0);
+    float nangle = (float)luaL_optnumber(L, 10, 0.0);
+    int   nvis   = (int)luaL_optinteger(L, 11, 1);
 
+    // Keep CanvasPanel and Image widgets transparent so they never draw white boxes
+    if (w->type == W_CANVAS || w->type == W_IMAGE) {
+        na = 0.0f;
+    }
+
+    // Ensure AutoSize TextBlocks always have a valid bounding box
+    if (w->type == W_TEXTTBLOCK) {
+        if (nw <= 1.0f) nw = 240.0f;
+        if (nh <= 1.0f) nh = 24.0f;
+    }
+
+    int textChanged = 0;
     if (lua_isstring(L, 12)) {
         const char* txt = lua_tostring(L, 12);
         if (txt && strcmp(w->text, txt) != 0) {
             snprintf(w->text, sizeof(w->text), "%s", txt);
+            textChanged = 1;
         }
     }
+
+    // Skip redundant UIKit updates if nothing changed (keeps 60Hz silky smooth)
+    if (!textChanged &&
+        w->visible == nvis &&
+        fabsf(w->x - nx) < 0.2f &&
+        fabsf(w->y - ny) < 0.2f &&
+        fabsf(w->w - nw) < 0.2f &&
+        fabsf(w->h - nh) < 0.2f &&
+        fabsf(w->angle - nangle) < 0.15f &&
+        fabsf(w->r - nr) < 0.01f &&
+        fabsf(w->g - ng) < 0.01f &&
+        fabsf(w->b - nb) < 0.01f &&
+        fabsf(w->a - na) < 0.01f) {
+        return 0;
+    }
+
+    w->x       = nx;
+    w->y       = ny;
+    w->w       = nw;
+    w->h       = nh;
+    w->r       = nr;
+    w->g       = ng;
+    w->b       = nb;
+    w->a       = na;
+    w->angle   = nangle;
+    w->visible = nvis;
 
     ui_update_widget(w);
     return 0;
@@ -192,22 +223,15 @@ static int obj_tostring(lua_State* L) {
 static int actor_get_team(lua_State* L) {
     void* ptr = get_obj_ptr(L, 1);
     void* local = sdk_get_local_pawn();
-    if (!ptr) {
-        lua_pushinteger(L, -1);
-    } else if (ptr == local) {
-        lua_pushinteger(L, 1);
-    } else {
-        lua_pushinteger(L, 2);
-    }
+    if (!ptr) lua_pushinteger(L, -1);
+    else if (ptr == local) lua_pushinteger(L, 1);
+    else lua_pushinteger(L, 2);
     return 1;
 }
 
 static int actor_get_player_key(lua_State* L) {
     void* ptr = get_obj_ptr(L, 1);
-    if (!ptr) {
-        lua_pushnil(L);
-        return 1;
-    }
+    if (!ptr) { lua_pushnil(L); return 1; }
     lua_pushinteger(L, (lua_Integer)(uintptr_t)ptr);
     return 1;
 }
@@ -226,10 +250,7 @@ static int actor_is_dead(lua_State* L) {
 
 static int actor_get_loc(lua_State* L) {
     void* ptr = get_obj_ptr(L, 1);
-    if (!ptr) {
-        push_vec3_table(L, 0.0f, 0.0f, 0.0f);
-        return 1;
-    }
+    if (!ptr) { push_vec3_table(L, 0.0f, 0.0f, 0.0f); return 1; }
     float loc[3] = {0.0f, 0.0f, 0.0f};
     sdk_get_actor_location(ptr, loc);
     push_vec3_table(L, loc[0], loc[1], loc[2]);
@@ -239,27 +260,18 @@ static int actor_get_loc(lua_State* L) {
 static int actor_distance(lua_State* L) {
     void* a = get_obj_ptr(L, 1);
     void* b = get_obj_ptr(L, 2);
-    if (!a || !b) {
-        lua_pushnumber(L, 0.0);
-        return 1;
-    }
-    float la[3] = {0.0f, 0.0f, 0.0f};
-    float lb[3] = {0.0f, 0.0f, 0.0f};
+    if (!a || !b) { lua_pushnumber(L, 0.0); return 1; }
+    float la[3] = {0.0f, 0.0f, 0.0f}, lb[3] = {0.0f, 0.0f, 0.0f};
     sdk_get_actor_location(a, la);
     sdk_get_actor_location(b, lb);
-    float dx = la[0] - lb[0];
-    float dy = la[1] - lb[1];
-    float dz = la[2] - lb[2];
+    float dx = la[0] - lb[0], dy = la[1] - lb[1], dz = la[2] - lb[2];
     lua_pushnumber(L, (lua_Number)sqrtf(dx * dx + dy * dy + dz * dz));
     return 1;
 }
 
 static int actor_get_name(lua_State* L) {
     void* ptr = get_obj_ptr(L, 1);
-    if (!ptr) {
-        lua_pushstring(L, "");
-        return 1;
-    }
+    if (!ptr) { lua_pushstring(L, ""); return 1; }
     char nameBuf[128] = {0};
     sdk_get_actor_name(ptr, nameBuf, (int)sizeof(nameBuf));
     lua_pushstring(L, nameBuf[0] ? nameBuf : "PLAYER");
@@ -294,38 +306,27 @@ static int actor_set_ctrl_rot(lua_State* L) {
     } else {
         return 0;
     }
-
     if (isfinite(pitch) && isfinite(yaw) && isfinite(roll)) {
         sdk_set_control_rotation(pawn, pitch, yaw, roll);
     }
     return 0;
 }
 
-static int pc_get_pawn(lua_State* L) {
-    (void)L;
-    push_actor(L, sdk_get_local_pawn());
-    return 1;
-}
-
-static int pc_get_local_pc(lua_State* L) {
-    (void)L;
-    push_pc(L, sdk_get_local_controller());
-    return 1;
-}
-
-static int pc_line_of_sight(lua_State* L) {
-    (void)L;
-    lua_pushboolean(L, 1);
-    return 1;
-}
+static int pc_get_pawn(lua_State* L) { push_actor(L, sdk_get_local_pawn()); return 1; }
+static int pc_get_local_pc(lua_State* L) { push_pc(L, sdk_get_local_controller()); return 1; }
+static int pc_line_of_sight(lua_State* L) { (void)L; lua_pushboolean(L, 1); return 1; }
 
 static int shared_project_w2s(lua_State* L, int worldIdx, int outIdx) {
     float world[3] = {0.0f, 0.0f, 0.0f};
-    float scr[2]   = {-9999.0f, -9999.0f};
+    float scr[2]   = {0.0f, 0.0f};
     int ok = 0;
 
     if (read_vec3_arg(L, worldIdx, world)) {
         ok = sdk_world_to_screen(world, scr);
+    }
+    if (!ok) {
+        scr[0] = 0.0f;
+        scr[1] = 0.0f;
     }
 
     if (outIdx > 0 && (lua_istable(L, outIdx) || lua_isuserdata(L, outIdx))) {
@@ -338,10 +339,7 @@ static int shared_project_w2s(lua_State* L, int worldIdx, int outIdx) {
     return 2;
 }
 
-static int pc_project_w2s(lua_State* L) {
-    return shared_project_w2s(L, 2, 3);
-}
-
+static int pc_project_w2s(lua_State* L) { return shared_project_w2s(L, 2, 3); }
 static int gs_project_w2s(lua_State* L) {
     int worldIdx = (lua_istable(L, 1) && lua_gettop(L) >= 3) ? 3 : 2;
     return shared_project_w2s(L, worldIdx, worldIdx + 1);
@@ -404,27 +402,25 @@ static int l_nyx_sdk_diag(lua_State* L) {
     void* pawn = sdk_get_local_pawn();
     void* arr[64];
     int n = sdk_get_all_players(arr, 64);
-    NyxLog("[Diag] World=%p PC=%p Pawn=%p Players=%d", w, pc, pawn, n);
+    float sw = 0, sh = 0;
+    sdk_get_screen_size(&sw, &sh);
+    NyxLog("[Diag] Screen=%.0fx%.0f World=%p PC=%p Pawn=%p Players=%d", sw, sh, w, pc, pawn, n);
     lua_pushinteger(L, n);
     return 1;
 }
 
 static int check_obj_valid(lua_State* L, int idx) {
     if (lua_isnoneornil(L, idx)) return 0;
-
     if (lua_istable(L, idx)) {
         lua_getfield(L, idx, "__nyx_destroyed");
         int dead = lua_toboolean(L, -1);
         lua_pop(L, 1);
         return !dead;
     }
-
     ActorUD* ud = (ActorUD*)luaL_testudata(L, idx, MT_ACTOR);
     if (ud) return ud->ptr != NULL && sdk_is_alive(ud->ptr);
-
     ud = (ActorUD*)luaL_testudata(L, idx, MT_PC);
     if (ud) return ud->ptr != NULL;
-
     if (lua_islightuserdata(L, idx)) return lua_touserdata(L, idx) != NULL;
     if (lua_isuserdata(L, idx)) return lua_touserdata(L, idx) != NULL;
     return lua_toboolean(L, idx);
@@ -453,47 +449,14 @@ static int l_slua_array(lua_State* L) {
 
 static int l_import(lua_State* L) {
     const char* cls = luaL_optstring(L, 1, "");
-
-    if (strcmp(cls, "Vector2D") == 0 || strstr(cls, ".Vector2D")) {
-        lua_getglobal(L, "FVector2D");
-        if (!lua_isnil(L, -1)) return 1;
-        lua_pop(L, 1);
-    }
-    if (strcmp(cls, "Vector") == 0 || strstr(cls, ".Vector")) {
-        lua_getglobal(L, "FVector");
-        if (!lua_isnil(L, -1)) return 1;
-        lua_pop(L, 1);
-    }
-    if (strcmp(cls, "Rotator") == 0 || strstr(cls, ".Rotator")) {
-        lua_getglobal(L, "FRotator");
-        if (!lua_isnil(L, -1)) return 1;
-        lua_pop(L, 1);
-    }
-    if (strcmp(cls, "LinearColor") == 0 || strstr(cls, ".LinearColor")) {
-        lua_getglobal(L, "FLinearColor");
-        if (!lua_isnil(L, -1)) return 1;
-        lua_pop(L, 1);
-    }
-    if (strcmp(cls, "SlateColor") == 0 || strstr(cls, ".SlateColor")) {
-        lua_getglobal(L, "FSlateColor");
-        if (!lua_isnil(L, -1)) return 1;
-        lua_pop(L, 1);
-    }
-    if (strstr(cls, "GameplayStatics")) {
-        lua_getglobal(L, "GameplayStatics");
-        if (lua_istable(L, -1)) return 1;
-        lua_pop(L, 1);
-    }
-    if (strstr(cls, "WidgetLayoutLibrary")) {
-        lua_getglobal(L, "WidgetLayoutLibrary");
-        if (lua_istable(L, -1)) return 1;
-        lua_pop(L, 1);
-    }
-    if (strstr(cls, "KismetMathLibrary")) {
-        lua_getglobal(L, "KismetMathLibrary");
-        if (lua_istable(L, -1)) return 1;
-        lua_pop(L, 1);
-    }
+    if (strcmp(cls, "Vector2D") == 0 || strstr(cls, ".Vector2D")) { lua_getglobal(L, "FVector2D"); if (!lua_isnil(L, -1)) return 1; lua_pop(L, 1); }
+    if (strcmp(cls, "Vector") == 0 || strstr(cls, ".Vector")) { lua_getglobal(L, "FVector"); if (!lua_isnil(L, -1)) return 1; lua_pop(L, 1); }
+    if (strcmp(cls, "Rotator") == 0 || strstr(cls, ".Rotator")) { lua_getglobal(L, "FRotator"); if (!lua_isnil(L, -1)) return 1; lua_pop(L, 1); }
+    if (strcmp(cls, "LinearColor") == 0 || strstr(cls, ".LinearColor")) { lua_getglobal(L, "FLinearColor"); if (!lua_isnil(L, -1)) return 1; lua_pop(L, 1); }
+    if (strcmp(cls, "SlateColor") == 0 || strstr(cls, ".SlateColor")) { lua_getglobal(L, "FSlateColor"); if (!lua_isnil(L, -1)) return 1; lua_pop(L, 1); }
+    if (strstr(cls, "GameplayStatics")) { lua_getglobal(L, "GameplayStatics"); if (lua_istable(L, -1)) return 1; lua_pop(L, 1); }
+    if (strstr(cls, "WidgetLayoutLibrary")) { lua_getglobal(L, "WidgetLayoutLibrary"); if (lua_istable(L, -1)) return 1; lua_pop(L, 1); }
+    if (strstr(cls, "KismetMathLibrary")) { lua_getglobal(L, "KismetMathLibrary"); if (lua_istable(L, -1)) return 1; lua_pop(L, 1); }
 
     lua_newtable(L);
     lua_pushcfunction(L, l_stub_false);
@@ -501,11 +464,7 @@ static int l_import(lua_State* L) {
     return 1;
 }
 
-static int l_game_isvalid(lua_State* L) {
-    lua_pushboolean(L, check_obj_valid(L, pick_arg_index(L)));
-    return 1;
-}
-
+static int l_game_isvalid(lua_State* L) { lua_pushboolean(L, check_obj_valid(L, pick_arg_index(L))); return 1; }
 static int l_game_get_all(lua_State* L) {
     lua_newtable(L);
     void* players[256];
@@ -516,28 +475,13 @@ static int l_game_get_all(lua_State* L) {
     }
     return 1;
 }
-
-static int l_gpd_local_char(lua_State* L) {
-    push_actor(L, sdk_get_local_pawn());
-    return 1;
-}
-
-static int l_gpd_all_chars(lua_State* L) {
-    return l_game_get_all(L);
-}
-
-static int l_gpd_pc(lua_State* L) {
-    push_pc(L, sdk_get_local_controller());
-    return 1;
-}
-
-static int l_get_world(lua_State* L) {
-    push_actor(L, sdk_get_world());
-    return 1;
-}
+static int l_gpd_local_char(lua_State* L) { push_actor(L, sdk_get_local_pawn()); return 1; }
+static int l_gpd_all_chars(lua_State* L) { return l_game_get_all(L); }
+static int l_gpd_pc(lua_State* L) { push_pc(L, sdk_get_local_controller()); return 1; }
+static int l_get_world(lua_State* L) { push_actor(L, sdk_get_world()); return 1; }
 
 // ══════════════════════════════════════════════════════════════════
-// GameLua Runtime + Full UMG Canvas / Border / TextBlock Bridge
+// GameLua Runtime + UMG Pivot-Compensated UIKit Bridge
 // ══════════════════════════════════════════════════════════════════
 static const char* k_lua_shims =
     "_G.FSlateColor = function(c) return c end\n"
@@ -555,19 +499,32 @@ static const char* k_lua_shims =
     "  end\n"
     "}\n"
     "\n"
-    "-- ─── UMG Widget & Slot Tree backed by overlay.mm ───\n"
+    "-- ─── UMG Widget & Slot Tree with UIKit Center-Pivot Compensation ───\n"
     "local function update_widget_tree(w)\n"
     "  if not w or w.__nyx_destroyed then return end\n"
-    "  local absX = (w._parentX or 0) + (w._x or 0) - (w._w or 0) * (w._alignX or 0)\n"
-    "  local absY = (w._parentY or 0) + (w._y or 0) - (w._h or 0) * (w._alignY or 0)\n"
-    "  local vis  = ((w._parentVis == nil or w._parentVis == 1) and (w._vis == 1)) and 1 or 0\n"
+    "  local width  = w._w or 0\n"
+    "  local height = w._h or 0\n"
+    "  local angle  = w._angle or 0\n"
+    "  local absX   = (w._parentX or 0) + (w._x or 0) - width * (w._alignX or 0)\n"
+    "  local absY   = (w._parentY or 0) + (w._y or 0) - height * (w._alignY or 0)\n"
+    "  local vis    = ((w._parentVis == nil or w._parentVis == 1) and (w._vis == 1)) and 1 or 0\n"
+    "\n"
+    "  -- UMG rotates lines around RenderTransformPivot=(0.0, 0.5), whereas UIView rotates around (0.5, 0.5).\n"
+    "  -- Shift frame origin so the rotated line starts at the exact left-center anchor point.\n"
+    "  if angle ~= 0 and width > 0 then\n"
+    "    local rad = angle * 0.017453292519943295\n"
+    "    local halfW = width * 0.5\n"
+    "    absX = absX + halfW * (math.cos(rad) - 1.0)\n"
+    "    absY = absY + halfW * math.sin(rad)\n"
+    "  end\n"
+    "\n"
     "  if w._ptr then\n"
-    "    __nyx_widget_sync(w._ptr, absX, absY, w._w or 0, w._h or 0, w._r or 1, w._g or 1, w._b or 1, w._a or 1, w._angle or 0, vis, w._text)\n"
+    "    __nyx_widget_sync(w._ptr, absX, absY, width, height, w._r or 1, w._g or 1, w._b or 1, w._a or 1, angle, vis, w._text)\n"
     "  end\n"
     "  if w._children then\n"
     "    for _, ch in ipairs(w._children) do\n"
-    "      ch._parentX = absX\n"
-    "      ch._parentY = absY\n"
+    "      ch._parentX = (w._parentX or 0) + (w._x or 0) - width * (w._alignX or 0)\n"
+    "      ch._parentY = (w._parentY or 0) + (w._y or 0) - height * (w._alignY or 0)\n"
     "      ch._parentVis = vis\n"
     "      update_widget_tree(ch)\n"
     "    end\n"
@@ -588,7 +545,14 @@ static const char* k_lua_shims =
     "  if v then self._w._alignX = v.X or 0; self._w._alignY = v.Y or 0 end\n"
     "  update_widget_tree(self._w)\n"
     "end\n"
-    "function SlotMT:SetAutoSize(b) self._w._autoSize = b end\n"
+    "function SlotMT:SetAutoSize(b)\n"
+    "  self._w._autoSize = b\n"
+    "  if b and self._w._isText then\n"
+    "    if (self._w._w or 0) <= 1 then self._w._w = 240 end\n"
+    "    if (self._w._h or 0) <= 1 then self._w._h = 24 end\n"
+    "    update_widget_tree(self._w)\n"
+    "  end\n"
+    "end\n"
     "function SlotMT:SetZOrder(z) self._w._z = z end\n"
     "\n"
     "local WidgetMT = {}\n"
@@ -601,7 +565,7 @@ static const char* k_lua_shims =
     "  return WidgetMT[k]\n"
     "end\n"
     "function WidgetMT:SetBrushColor(c)\n"
-    "  if c then\n"
+    "  if c and not self._isCanvas then\n"
     "    self._r = c.R or 1; self._g = c.G or 1; self._b = c.B or 1; self._a = c.A or 1\n"
     "  end\n"
     "  update_widget_tree(self)\n"
@@ -661,11 +625,14 @@ static const char* k_lua_shims =
     "end\n"
     "\n"
     "local function create_umg_widget(clsPath)\n"
+    "  local isCanvas = tostring(clsPath or ''):find('CanvasPanel') ~= nil\n"
+    "  local isText   = tostring(clsPath or ''):find('TextBlock') ~= nil\n"
     "  local ptr = __nyx_widget_new(clsPath or '')\n"
     "  return setmetatable({\n"
-    "    _ptr = ptr, _x = 0, _y = 0, _w = 0, _h = 0,\n"
+    "    _ptr = ptr, _isCanvas = isCanvas, _isText = isText,\n"
+    "    _x = 0, _y = 0, _w = isText and 240 or 0, _h = isText and 24 or 0,\n"
     "    _alignX = 0, _alignY = 0,\n"
-    "    _r = 1, _g = 1, _b = 1, _a = 1,\n"
+    "    _r = 1, _g = 1, _b = 1, _a = isCanvas and 0 or 1,\n"
     "    _angle = 0, _vis = 1, _text = '',\n"
     "    _parentX = 0, _parentY = 0, _parentVis = 1,\n"
     "    _children = {}\n"
@@ -737,16 +704,16 @@ static const char* k_lua_shims =
     "end\n"
     "_G.__nyx_make_safe_module = make_safe_module\n"
     "\n"
-    "-- ─── Timers (supports AddTimerOnce & AddTicker) ───\n"
+    "-- ─── Timers (60Hz step = 0.016s) ───\n"
     "local tickers = {}\n"
     "local next_tk_id = 1\n"
     "local function add_tk_internal(once, a, b, c, ...)\n"
     "  if a == _G.time_ticker or a == _G.timer then return add_tk_internal(once, b, c, ...) end\n"
     "  local interval, fn, args\n"
     "  if type(a) == 'function' then\n"
-    "    interval = 0.03; fn = a; args = { b, c, ... }\n"
+    "    interval = 0.016; fn = a; args = { b, c, ... }\n"
     "  else\n"
-    "    interval = tonumber(a) or 0.03; fn = b; args = { c, ... }\n"
+    "    interval = tonumber(a) or 0.016; fn = b; args = { c, ... }\n"
     "  end\n"
     "  if type(fn) ~= 'function' then return 0 end\n"
     "  local id = next_tk_id; next_tk_id = next_tk_id + 1\n"
@@ -771,7 +738,7 @@ static const char* k_lua_shims =
     "  for id, tk in pairs(tickers) do snapshot[id] = tk end\n"
     "  for id, tk in pairs(snapshot) do\n"
     "    if tickers[id] then\n"
-    "      tk.elapsed = tk.elapsed + 0.033\n"
+    "      tk.elapsed = tk.elapsed + 0.016\n"
     "      if tk.elapsed >= tk.interval then\n"
     "        if tk.once then tickers[id] = nil else tk.elapsed = 0 end\n"
     "        local ok, err = pcall(tk.fn, table.unpack(tk.args))\n"
@@ -811,7 +778,6 @@ static int nyx_module_loader(lua_State* L) {
 
 static int nyx_fallback_searcher(lua_State* L) {
     const char* modname = luaL_checkstring(L, 1);
-
     const char* dot   = strrchr(modname, '.');
     const char* slash = strrchr(modname, '/');
     const char* shortname = modname;
@@ -821,8 +787,6 @@ static int nyx_fallback_searcher(lua_State* L) {
     lua_getglobal(L, shortname);
     if (lua_isnil(L, -1)) {
         lua_pop(L, 1);
-        NyxLog("[require] auto-stub: %s -> _G.%s", modname, shortname);
-
         lua_getglobal(L, "__nyx_make_safe_module");
         if (lua_isfunction(L, -1) && lua_pcall(L, 0, 1, 0) == LUA_OK) {
             lua_pushvalue(L, -1);
@@ -842,11 +806,7 @@ static int nyx_fallback_searcher(lua_State* L) {
 
 static void register_module_searcher(lua_State* L) {
     lua_getglobal(L, "package");
-    if (!lua_istable(L, -1)) {
-        lua_pop(L, 1);
-        return;
-    }
-
+    if (!lua_istable(L, -1)) { lua_pop(L, 1); return; }
     lua_getfield(L, -1, "searchers");
     if (lua_istable(L, -1)) {
         lua_Integer nextIdx = (lua_Integer)lua_rawlen(L, -1) + 1;
@@ -867,10 +827,10 @@ static int actor_index(lua_State* L) {
     if (!lua_isnil(L, -1)) return 1;
     lua_pop(L, 3);
 
-    if (strcmp(key, "Health") == 0)    { lua_pushnumber(L, 100.0); return 1; }
-    if (strcmp(key, "HealthMax") == 0) { lua_pushnumber(L, 100.0); return 1; }
-    if (strcmp(key, "PlayerKey") == 0) { return actor_get_player_key(L); }
-    if (strcmp(key, "PlayerState") == 0) { return actor_get_player_state(L); }
+    if (strcmp(key, "Health") == 0)          { lua_pushnumber(L, 100.0); return 1; }
+    if (strcmp(key, "HealthMax") == 0)       { lua_pushnumber(L, 100.0); return 1; }
+    if (strcmp(key, "PlayerKey") == 0)       { return actor_get_player_key(L); }
+    if (strcmp(key, "PlayerState") == 0)     { return actor_get_player_state(L); }
     if (strcmp(key, "bIsWeaponFiring") == 0) { lua_pushboolean(L, 1); return 1; }
     if (strcmp(key, "bIsGunADS") == 0)       { lua_pushboolean(L, 0); return 1; }
 
@@ -880,7 +840,6 @@ static int actor_index(lua_State* L) {
 
 static void register_actor_mt(lua_State* L) {
     luaL_newmetatable(L, MT_ACTOR);
-
     lua_pushcfunction(L, obj_eq);       lua_setfield(L, -2, "__eq");
     lua_pushcfunction(L, obj_tostring); lua_setfield(L, -2, "__tostring");
     lua_pushcfunction(L, actor_index);  lua_setfield(L, -2, "__index");
@@ -903,13 +862,11 @@ static void register_actor_mt(lua_State* L) {
     lua_pushcfunction(L, actor_get_ctrl_rot);     lua_setfield(L, -2, "GetControlRotation");
     lua_pushcfunction(L, actor_set_ctrl_rot);     lua_setfield(L, -2, "SetControlRotation");
     lua_setfield(L, -2, "_methods");
-
     lua_pop(L, 1);
 }
 
 static void register_pc_mt(lua_State* L) {
     luaL_newmetatable(L, MT_PC);
-
     lua_pushcfunction(L, obj_eq);       lua_setfield(L, -2, "__eq");
     lua_pushcfunction(L, obj_tostring); lua_setfield(L, -2, "__tostring");
 
@@ -929,7 +886,6 @@ static void register_pc_mt(lua_State* L) {
     lua_pushcfunction(L, actor_get_loc);        lua_setfield(L, -2, "GetActorLocation");
     lua_pushcfunction(L, actor_is_alive);       lua_setfield(L, -2, "IsValid");
     lua_setfield(L, -2, "__index");
-
     lua_pop(L, 1);
 }
 
