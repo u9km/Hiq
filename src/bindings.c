@@ -6,8 +6,9 @@
 #include "widgets.h"
 #include "nyxlog.h"
 #include <math.h>
-#include <string.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -130,6 +131,7 @@ static int l_native_widget_new(lua_State* L) {
     w->b = 1.0f;
     w->a = 1.0f;
     w->visible = 1;
+    w->text[0] = '\0';
 
     ui_create_view_for_widget(w);
     lua_pushlightuserdata(L, w);
@@ -153,9 +155,8 @@ static int l_native_widget_sync(lua_State* L) {
 
     if (lua_isstring(L, 12)) {
         const char* txt = lua_tostring(L, 12);
-        if (!w->text || strcmp(w->text, txt) != 0) {
-            free(w->text);
-            w->text = strdup(txt);
+        if (txt && strcmp(w->text, txt) != 0) {
+            snprintf(w->text, sizeof(w->text), "%s", txt);
         }
     }
 
@@ -167,8 +168,7 @@ static int l_native_widget_destroy(lua_State* L) {
     Widget* w = (Widget*)lua_touserdata(L, 1);
     if (!w) return 0;
     ui_destroy_widget(w);
-    free(w->text);
-    w->text = NULL;
+    w->text[0] = '\0';
     free(w);
     return 0;
 }
@@ -451,8 +451,6 @@ static int l_slua_array(lua_State* L) {
     return 1;
 }
 
-// IMPORTANT: Return real constructors for Vector2D, LinearColor, etc. so
-// `local FLinearColor = import("LinearColor") or FLinearColor` works!
 static int l_import(lua_State* L) {
     const char* cls = luaL_optstring(L, 1, "");
 
