@@ -1,4 +1,4 @@
-name: Build NyxAimbot (Mode A + SDK)
+name: Build Nyx
 
 on:
   push:
@@ -80,7 +80,9 @@ jobs:
           echo ""
           echo "=== sdk zip ==="
           for cand in sdk.zip SDK.zip Sdk.zip SDK.ZIP; do
-            [ -f "$cand" ] && echo "  found: $cand ($(ls -lh $cand | awk '{print $5}'))"
+            if [ -f "$cand" ]; then
+              echo "  found: $cand ($(ls -lh "$cand" | awk '{print $5}'))"
+            fi
           done
 
       - name: Extract SDK
