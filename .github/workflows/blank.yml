@@ -1,4 +1,4 @@
-name: Build NYXRuntime (Linux Fast)
+name: Build NYXRuntime (arm64 No-Jailbreak)
 
 on:
   push:
@@ -25,8 +25,9 @@ jobs:
           test -f src/main.mm || (echo "Missing src/main.mm" && exit 1)
           test -f src/sdk_impl.c || (echo "Missing src/sdk_impl.c" && exit 1)
           test -f src/SDK_NYX.hpp || (echo "Missing src/SDK_NYX.hpp" && exit 1)
+          test -f script.lua || (echo "Missing script.lua" && exit 1)
           test -f sdk.zip || (echo "Missing sdk.zip" && exit 1)
-          ls -lh src/main.mm src/sdk_impl.c src/SDK_NYX.hpp sdk.zip
+          ls -lh src/main.mm src/sdk_impl.c src/SDK_NYX.hpp script.lua sdk.zip
 
       - name: Install Linux Dependencies
         run: |
@@ -58,10 +59,6 @@ jobs:
             rm -rf "$THEOS/sdks"/*.sdk/usr/include/c++
           fi
 
-          if [ ! -f "$THEOS/include/substrate.h" ] && [ ! -f "$THEOS/vendor/include/substrate.h" ]; then
-            printf '#pragma once\n#ifdef __cplusplus\nextern "C" {\n#endif\nvoid MSHookFunction(void *symbol, void *replace, void **result);\n#ifdef __cplusplus\n}\n#endif\n' > "$THEOS/include/substrate.h"
-          fi
-
       - name: Extract PUBGM Headers and Auto-Fix Prefix
         run: |
           rm -rf /tmp/sdk_extract src/SDK
@@ -73,22 +70,21 @@ jobs:
           cp -R "$HDR_DIR"/. src/SDK/
           python3 -c 'import pathlib; d=pathlib.Path("src/SDK"); ec=next(d.glob("*Engine_classes.hpp"),None); bf=next(d.glob("*Basic.hpp"),None); pref=(ec.name.replace("Engine_classes.hpp","") if ec else (bf.name.replace("Basic.hpp","") if bf else "")); (bf and pref and not (d/(pref+"Basic.hpp")).exists()) and (d/(pref+"Basic.hpp")).symlink_to(bf.name); p=pathlib.Path("src/SDK_NYX.hpp"); txt=p.read_text(errors="ignore"); (pref and not (d/"PUBGM_Basic.hpp").exists()) and p.write_text(txt.replace("PUBGM_", pref))'
 
-      - name: Sync Lua and Makefile
+      - name: Sync script.lua and Generate Jailed Makefile
         run: |
-          python3 -c 'import pathlib; p=pathlib.Path("src/main.mm"); s=pathlib.Path("script.lua"); t=p.read_text(); a="R\"NYX_LUA(\n"; b="\n)NYX_LUA\";"; i=t.find(a); j=t.find(b,i); s.exists() and i!=-1 and j!=-1 and p.write_text(t[:i+len(a)]+s.read_text(errors="ignore")+t[j:])'
-          printf 'GO_EASY_ON_ME = 1\nTARGET := iphone:clang:latest:14.0\nARCHS := arm64\ninclude $(THEOS)/makefiles/common.mk\nTWEAK_NAME := NYXRuntime\nNYXRuntime_FILES := src/main.mm src/sdk_impl.c\nNYXRuntime_CFLAGS := -fno-modules -fobjc-arc -std=c++17 -x objective-c++ -O2 -fvisibility=hidden -I. -Isrc -isystem src/SDK -Wno-error -Wno-unused-private-field -Wno-unused-function -Wno-deprecated-declarations\nNYXRuntime_CCFLAGS := -fno-modules -std=c++17 -O2 -fvisibility=hidden -I. -Isrc -isystem src/SDK -Wno-error -Wno-unused-private-field\nNYXRuntime_OBJCCFLAGS := -fno-modules -fobjc-arc -std=c++17 -O2 -fvisibility=hidden -I. -Isrc -isystem src/SDK -Wno-error -Wno-unused-private-field -Wno-unused-function -Wno-deprecated-declarations\nNYXRuntime_FRAMEWORKS := Foundation\nNYXRuntime_LDFLAGS := -Wl,-dead_strip\ninclude $(THEOS_MAKE_PATH)/tweak.mk\n' > Makefile
-          printf 'Package: com.nyx.runtime\nName: NYXRuntime\nVersion: 1.0.0\nArchitecture: iphoneos-arm64\nDescription: Headless Lua Runtime\nMaintainer: NYX\nAuthor: NYX\nSection: Tweaks\n' > control
+          python3 -c 'import pathlib,sys; p=pathlib.Path("src/main.mm"); s=pathlib.Path("script.lua"); t=p.read_text(); a="R\"NYX_LUA(\n"; b="\n)NYX_LUA\";"; i=t.find(a); j=t.find(b,i); assert i!=-1 and j!=-1, "NYX_LUA marker missing in src/main.mm"; lua=s.read_text(errors="ignore"); p.write_text(t[:i+len(a)]+lua+t[j:]); print("Embedded script.lua bytes:", len(lua))'
+          printf 'GO_EASY_ON_ME = 1\nTARGET := iphone:clang:latest:14.0\nARCHS := arm64\ninclude $(THEOS)/makefiles/common.mk\nLIBRARY_NAME := NYXRuntime\nNYXRuntime_FILES := src/main.mm src/sdk_impl.c\nNYXRuntime_INSTALL_PATH := @rpath\nNYXRuntime_CFLAGS := -fno-modules -fobjc-arc -std=c++17 -x objective-c++ -O2 -fvisibility=hidden -I. -Isrc -isystem src/SDK -Wno-error -Wno-unused-private-field -Wno-unused-function -Wno-deprecated-declarations\nNYXRuntime_CCFLAGS := -fno-modules -std=c++17 -O2 -fvisibility=hidden -I. -Isrc -isystem src/SDK -Wno-error -Wno-unused-private-field\nNYXRuntime_OBJCCFLAGS := -fno-modules -fobjc-arc -std=c++17 -O2 -fvisibility=hidden -I. -Isrc -isystem src/SDK -Wno-error -Wno-unused-private-field -Wno-unused-function -Wno-deprecated-declarations\nNYXRuntime_FRAMEWORKS := Foundation\nNYXRuntime_LDFLAGS := -Wl,-dead_strip -Wl,-install_name,@rpath/NYXRuntime.dylib\ninclude $(THEOS_MAKE_PATH)/library.mk\n' > Makefile
 
-      - name: Build
+      - name: Build Jailed arm64 Dylib
         run: |
           make clean || true
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless -j$(nproc) || make package FINALPACKAGE=1 -j$(nproc)
+          make FINALPACKAGE=1 -j$(nproc)
 
-      - name: Sign Dylib
+      - name: Sign & Verify No-Jailbreak Dependencies
         run: |
           mkdir -p dist
           DYLIB=$(find .theos/obj -type f -name "NYXRuntime.dylib" | head -n 1)
-          test -n "$DYLIB" || (echo "Dylib not built" && exit 1)
+          test -n "$DYLIB" || (echo "NYXRuntime.dylib not built" && exit 1)
           cp "$DYLIB" dist/NYXRuntime.dylib
           if [ -x "$THEOS/toolchain/linux/iphone/bin/strip" ]; then
             "$THEOS/toolchain/linux/iphone/bin/strip" -x dist/NYXRuntime.dylib || true
@@ -97,11 +93,15 @@ jobs:
           if [ -n "$LDID_BIN" ]; then
             "$LDID_BIN" -S dist/NYXRuntime.dylib
           fi
-          cp packages/*.deb dist/ 2>/dev/null || true
+          OTOOL_BIN=$(find "$THEOS/toolchain" -type f \( -name "otool" -o -name "*otool*" \) -executable | head -n 1)
+          if [ -n "$OTOOL_BIN" ]; then
+            echo "=== Linked Libraries (Must be Apple System Only) ==="
+            "$OTOOL_BIN" -L dist/NYXRuntime.dylib
+          fi
           ls -lh dist/
 
-      - name: Upload Artifacts
+      - name: Upload Jailed Dylib
         uses: actions/upload-artifact@v4
         with:
-          name: NYXRuntime-arm64
-          path: dist/*
+          name: NYXRuntime-arm64-NoJB
+          path: dist/NYXRuntime.dylib
