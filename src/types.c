@@ -1,4 +1,6 @@
-#include "types.h"
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
 
 static int l_fvector_new(lua_State* L) {
     FVector v = {0, 0, 0};
