@@ -1,241 +1,116 @@
-name: Build Nyx
+#pragma once
 
-on:
-  push:
-    branches: [main, master]
-    tags: ['v*']
-  pull_request:
-  workflow_dispatch:
-    inputs:
-      verbose_build:
-        description: 'تشغيل سجل تفصيلي أثناء البناء'
-        type: boolean
-        default: false
+// ══════════════════════════════════════════════════════════════════
+// SDK_NYX.hpp — SDK header for NyxAimbot (Mode A)
+// ══════════════════════════════════════════════════════════════════
 
-permissions:
-  contents: write
+#include <cstdint>
+#include <set>
+#include <string>
+#include <vector>
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+// Core system (UObject, TArray, FName, TUObjectArray, FNamePool)
+#include "LUCFER-XO_Basic.hpp"
 
-env:
-  DYLIB_NAME: MeemoApp_vA1.dylib
-  ZIG_VERSION: '0.13.0'
-  PYTHON_VERSION: '3.11'
+// Object system (UClass, UFunction, UStruct, UProperty)
+#include "LUCFER-XO_CoreUObject_structs.hpp"
+#include "LUCFER-XO_CoreUObject_classes.hpp"
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
+// Engine prerequisites (FKey, ETouchIndex, FSlateBrush, FInputChord)
+#if __has_include("LUCFER-XO_InputCore_structs.hpp")
+#include "LUCFER-XO_InputCore_structs.hpp"
+#endif
+#if __has_include("LUCFER-XO_InputCore_classes.hpp")
+#include "LUCFER-XO_InputCore_classes.hpp"
+#endif
 
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
+#if __has_include("LUCFER-XO_SlateCore_structs.hpp")
+#include "LUCFER-XO_SlateCore_structs.hpp"
+#endif
+#if __has_include("LUCFER-XO_SlateCore_classes.hpp")
+#include "LUCFER-XO_SlateCore_classes.hpp"
+#endif
 
-      - name: Verify repository structure (Fail-Fast)
-        run: |
-          set -euo pipefail
-          echo "=== Verifying required files ==="
+#if __has_include("LUCFER-XO_Slate_structs.hpp")
+#include "LUCFER-XO_Slate_structs.hpp"
+#endif
+#if __has_include("LUCFER-XO_Slate_classes.hpp")
+#include "LUCFER-XO_Slate_classes.hpp"
+#endif
 
-          [ -d src ] || { echo "::error::src/ directory is missing"; exit 1; }
-          [ -f script.lua ] || { echo "::error::script.lua is missing"; exit 1; }
-          echo "  ✓ script.lua ($(wc -c < script.lua) bytes)"
+#if __has_include("LUCFER-XO_PhysicsCore_structs.hpp")
+#include "LUCFER-XO_PhysicsCore_structs.hpp"
+#endif
+#if __has_include("LUCFER-XO_PacketHandler_structs.hpp")
+#include "LUCFER-XO_PacketHandler_structs.hpp"
+#endif
+#if __has_include("LUCFER-XO_AnimationCore_structs.hpp")
+#include "LUCFER-XO_AnimationCore_structs.hpp"
+#endif
 
-          MISSING=0
-          for f in main.c menu.h menu.mm nyxlog.h nyxlog.mm sdk_impl.c \
-                   SDK_NYX.hpp bindings.c types.c types.h widgets.c widgets.h \
-                   overlay.mm stubs.c; do
-            if [ -f "src/$f" ]; then
-              printf "  ✓ src/%s (%s bytes)\n" "$f" "$(wc -c < "src/$f")"
-            else
-              echo "::error::Missing required file: src/$f"
-              MISSING=1
-            fi
-          done
+// Engine (AActor, APawn, ACharacter, AController, APlayerController,
+//         UWorld, ULevel, USceneComponent, USkeletalMeshComponent)
+#include "LUCFER-XO_Engine_structs.hpp"
+#include "LUCFER-XO_Engine_classes.hpp"
 
-          SDK_ZIP=""
-          for cand in sdk.zip SDK.zip Sdk.zip SDK.ZIP; do
-            if [ -f "$cand" ]; then
-              SDK_ZIP="$cand"
-              echo "  ✓ SDK archive: $cand ($(ls -lh "$cand" | awk '{print $5}'))"
-              break
-            fi
-          done
+// Game module prerequisites (Tags, AI, UMG, Audio)
+#if __has_include("LUCFER-XO_GameplayTags_structs.hpp")
+#include "LUCFER-XO_GameplayTags_structs.hpp"
+#endif
+#if __has_include("LUCFER-XO_GameplayTags_classes.hpp")
+#include "LUCFER-XO_GameplayTags_classes.hpp"
+#endif
 
-          if [ -z "$SDK_ZIP" ]; then
-            echo "::error::No SDK zip archive found in repository root"
-            MISSING=1
-          fi
+#if __has_include("LUCFER-XO_GameplayTasks_structs.hpp")
+#include "LUCFER-XO_GameplayTasks_structs.hpp"
+#endif
+#if __has_include("LUCFER-XO_GameplayTasks_classes.hpp")
+#include "LUCFER-XO_GameplayTasks_classes.hpp"
+#endif
 
-          [ "$MISSING" -eq 0 ] || exit 1
-          echo "SDK_ZIP=$SDK_ZIP" >> "$GITHUB_ENV"
+#if __has_include("LUCFER-XO_NavigationSystem_structs.hpp")
+#include "LUCFER-XO_NavigationSystem_structs.hpp"
+#endif
+#if __has_include("LUCFER-XO_NavigationSystem_classes.hpp")
+#include "LUCFER-XO_NavigationSystem_classes.hpp"
+#endif
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
+#if __has_include("LUCFER-XO_AIModule_structs.hpp")
+#include "LUCFER-XO_AIModule_structs.hpp"
+#endif
+#if __has_include("LUCFER-XO_AIModule_classes.hpp")
+#include "LUCFER-XO_AIModule_classes.hpp"
+#endif
 
-      - name: Restore caches (ldid, iOS SDK, Lua, pip)
-        uses: actions/cache@v4
-        with:
-          path: |
-            /tmp/ldid-bin
-            /tmp/theos-sdks
-            /tmp/lua-5.4.6
-            ~/.cache/pip
-          key: nyx-deps-${{ runner.os }}-ios16.5-lua5.4.6-zig${{ env.ZIG_VERSION }}-v4
-          restore-keys: |
-            nyx-deps-${{ runner.os }}-
+#if __has_include("LUCFER-XO_MovieScene_structs.hpp")
+#include "LUCFER-XO_MovieScene_structs.hpp"
+#endif
+#if __has_include("LUCFER-XO_MovieScene_classes.hpp")
+#include "LUCFER-XO_MovieScene_classes.hpp"
+#endif
 
-      - name: Install system tools & lld
-        run: |
-          set -euo pipefail
-          sudo apt-get update -q
-          sudo apt-get install -y -q \
-            make git curl wget unzip xxd dpkg-dev clang \
-            build-essential libssl-dev libplist-dev
+#if __has_include("LUCFER-XO_UMG_structs.hpp")
+#include "LUCFER-XO_UMG_structs.hpp"
+#endif
+#if __has_include("LUCFER-XO_UMG_classes.hpp")
+#include "LUCFER-XO_UMG_classes.hpp"
+#endif
 
-          sudo apt-get install -y -q lld 2>/dev/null || \
-            sudo apt-get install -y -q lld-18 2>/dev/null || \
-            sudo apt-get install -y -q lld-19 2>/dev/null || \
-            echo "::warning::lld not installed via apt; falling back to Makefile"
-          ls /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null || true
+#if __has_include("LUCFER-XO_AnimGraphRuntime_structs.hpp")
+#include "LUCFER-XO_AnimGraphRuntime_structs.hpp"
+#endif
+#if __has_include("LUCFER-XO_AnimGraphRuntime_classes.hpp")
+#include "LUCFER-XO_AnimGraphRuntime_classes.hpp"
+#endif
 
-      - name: Install Zig ${{ env.ZIG_VERSION }}
-        run: |
-          set -euo pipefail
-          pip install -q "ziglang==${ZIG_VERSION}"
-          ZIG=$(python3 -c "import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), 'zig'))")
-          test -x "$ZIG" || { echo "::error::zig binary not found"; exit 1; }
-          sudo ln -sf "$ZIG" /usr/local/bin/zig
-          echo "Zig version: $(zig version)"
+#if __has_include("LUCFER-XO_AkAudio_structs.hpp")
+#include "LUCFER-XO_AkAudio_structs.hpp"
+#endif
+#if __has_include("LUCFER-XO_AkAudio_classes.hpp")
+#include "LUCFER-XO_AkAudio_classes.hpp"
+#endif
 
-      - name: Install or restore ldid
-        run: |
-          set -euo pipefail
-          if [ -x /tmp/ldid-bin/ldid ]; then
-            echo "✓ Restored ldid from cache"
-            sudo cp /tmp/ldid-bin/ldid /usr/local/bin/ldid
-          elif ! command -v ldid >/dev/null 2>&1; then
-            echo "Building ldid from source..."
-            git clone --depth 1 https://github.com/ProcursusTeam/ldid /tmp/ldid-src
-            make -C /tmp/ldid-src -j"$(nproc)" CXX=clang++ CC=clang
-            mkdir -p /tmp/ldid-bin
-            cp /tmp/ldid-src/ldid /tmp/ldid-bin/ldid
-            sudo cp /tmp/ldid-bin/ldid /usr/local/bin/ldid
-          fi
-          sudo chmod +x /usr/local/bin/ldid
-          ldid -h 2>&1 | head -n 3 || true
-
-      - name: Extract SDK
-        run: |
-          set -euo pipefail
-          rm -rf vendor/sdk
-          mkdir -p vendor/sdk
-          unzip -qo "$SDK_ZIP" -d vendor/sdk/
-
-          if [ -d vendor/sdk/SDK ]; then
-            echo "Flattening SDK/ prefix..."
-            cp -a vendor/sdk/SDK/. vendor/sdk/
-            rm -rf vendor/sdk/SDK
-          fi
-
-          HPP_COUNT=$(find vendor/sdk -maxdepth 1 -type f -name '*.hpp' | wc -l)
-          echo "Extracted size: $(du -sh vendor/sdk/ | awk '{print $1}') ($HPP_COUNT .hpp files)"
-
-          for f in LUCFER-XO_Basic.hpp LUCFER-XO_Basic_classes.hpp \
-                   LUCFER-XO_CoreUObject_classes.hpp \
-                   LUCFER-XO_Engine_classes.hpp \
-                   LUCFER-XO_ShadowTrackerExtra_classes.hpp; do
-            if [ ! -f "vendor/sdk/$f" ]; then
-              echo "::error::Missing critical SDK header: $f"
-              ls vendor/sdk/ | head -20
-              exit 1
-            fi
-            echo "  ✓ $f"
-          done
-
-      - name: Build project
-        run: |
-          set -euo pipefail
-          make check
-          if [ "${{ inputs.verbose_build }}" = "true" ]; then
-            make -j"$(nproc)" V=1 build
-          else
-            make -j"$(nproc)" build
-          fi
-
-      - name: Verify Mach-O dylib & generate summary
-        run: |
-          set -euo pipefail
-          test -f "$DYLIB_NAME" || { echo "::error::$DYLIB_NAME not produced"; ls -la; exit 1; }
-          file "$DYLIB_NAME"
-          sha256sum "$DYLIB_NAME" | tee "${DYLIB_NAME}.sha256"
-
-          python3 - <<'EOF'
-          import hashlib, os, struct
-
-          dylib = os.environ["DYLIB_NAME"]
-          with open(dylib, "rb") as f:
-              data = f.read()
-
-          magic, cputype, _, filetype, ncmds, _, _ = struct.unpack("<IiiIIII", data[:28])
-          assert magic == 0xfeedfacf, f"Not 64-bit Mach-O: 0x{magic:08x}"
-          assert cputype == 0x0100000c, f"Not arm64: 0x{cputype:08x}"
-          assert filetype == 6, f"Not MH_DYLIB: {filetype}"
-          assert len(data) > 100_000, f"Binary unexpectedly small: {len(data)} bytes"
-
-          pos = 32
-          found_sig = False
-          for _ in range(ncmds):
-              cmd, cmdsize = struct.unpack("<II", data[pos:pos + 8])
-              if cmd == 0x1d:  # LC_CODE_SIGNATURE
-                  found_sig = True
-                  break
-              pos += cmdsize
-          assert found_sig, "LC_CODE_SIGNATURE missing"
-
-          sha256 = hashlib.sha256(data).hexdigest()
-          size_kb = len(data) / 1024
-          print(f"✓ Valid signed arm64 dylib ({size_kb:.1f} KB)")
-
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as s:
-                  s.write("### Build Summary\n\n")
-                  s.write("| Property | Value |\n|---|---|\n")
-                  s.write(f"| **Artifact** | `{dylib}` |\n")
-                  s.write(f"| **Architecture** | `arm64` (Mach-O 64-bit dylib) |\n")
-                  s.write(f"| **Code Signature** | Verified (`LC_CODE_SIGNATURE`) |\n")
-                  s.write(f"| **Size** | {size_kb:.1f} KB ({len(data):,} bytes) |\n")
-                  s.write(f"| **SHA-256** | `{sha256}` |\n")
-          EOF
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: NyxAimbot-ModeA
-          path: |
-            ${{ env.DYLIB_NAME }}
-            ${{ env.DYLIB_NAME }}.sha256
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Create GitHub Release (on tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$DYLIB_NAME" "${DYLIB_NAME}.sha256" --clobber
-          else
-            gh release create "$TAG" \
-              "$DYLIB_NAME" "${DYLIB_NAME}.sha256" \
-              --title "Release $TAG" \
-              --generate-notes
-          fi
+// Game-specific (ABRPlayerCharacterBase, AASTExtraPlayerCharacter,
+//                AASTExtraPlayerState, ASTExtraGameStateBase, etc.)
+#include "LUCFER-XO_ShadowTrackerExtra_structs.hpp"
+#include "LUCFER-XO_ShadowTrackerExtra_classes.hpp"
