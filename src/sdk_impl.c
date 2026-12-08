@@ -1,48 +1,359 @@
-// sdk_impl.c — implements SDK core methods and binds to game memory
-// Compiles as C++ (via Makefile rule)
-#include <cstring>
-#include <cstdlib>
-#include <string>
-#include <vector>
-#include <mach-o/dyld.h>
+// src/sdk_impl.c — Super crash-safe & high-performance SDK runtime (C++17 / iOS arm64)
 #include "SDK_NYX.hpp"
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <string>
+#include <type_traits>
+#include <vector>
 
 // ══════════════════════════════════════════════════════════════════
-// Game offsets
+// Verified Game Virtual Addresses (IDA 0x10... — paired with dyld slide)
 // ══════════════════════════════════════════════════════════════════
-#define OFF_GUObjectArray    0x0AEEA7E8
-#define OFF_GName_Data       0x0ACADED0
-#define OFF_GWorld_Data      0x0B103D80
+#define VA_GUObjectArray        0x10AEEA7E8ULL
+#define VA_GName_Data           0x10ACADED0ULL
+#define VA_GName_Func           0x105487F70ULL
+#define VA_GWorld_Data          0x10B103D80ULL
+#define VA_GWorld_Func          0x10223CD4CULL
+#define VA_ActorArray_Func      0x106800304ULL
+
+// ULevel encrypted ActorArray offset (0xA0 standard in UE4 PUBG iOS;
+// set to 0x0ULL if VA_ActorArray_Func takes ULevel* directly)
+#define USE_ACTOR_ARRAY_DECRYPT 1
+#define OFF_LEVEL_ACTORS_ENC    0xA0ULL
 
 // ══════════════════════════════════════════════════════════════════
-// Image base & helpers
+// Runtime State
 // ══════════════════════════════════════════════════════════════════
-static uintptr_t   g_base  = 0;
-static SDK::UWorld* g_world = nullptr;
+static uintptr_t               g_slide       = 0;
+static bool                    g_slide_init  = false;
+static SDK::UWorld*            g_world       = nullptr;
+static SDK::APlayerController* g_cached_pc   = nullptr;
 
-static uintptr_t ue_base(void) {
-    if (!g_base) {
-        g_base = (uintptr_t)_dyld_get_image_header(0);
-    }
-    return g_base;
+struct RawTArray {
+    uintptr_t Data;
+    int32_t   Count;
+    int32_t   Max;
+};
+
+// Zero-allocation fixed hash table for UClass* -> isPlayerCharacter
+struct ClassCacheEntry {
+    uintptr_t cls_ptr;
+    int8_t    state; // 0 = empty, 1 = not player, 2 = player
+};
+static constexpr size_t CLASS_CACHE_SIZE = 512; // power of 2
+static ClassCacheEntry  g_class_cache[CLASS_CACHE_SIZE] = {};
+static uintptr_t        g_cache_world = 0;
+
+static inline void reset_class_cache(void) {
+    std::memset(g_class_cache, 0, sizeof(g_class_cache));
 }
 
-static void refresh_globals(void) {
-    uintptr_t base = ue_base();
-    if (!base) return;
-    SDK::UObject::GUObjectArray = (SDK::FUObjectArray*)(base + OFF_GUObjectArray);
-    SDK::FName::GNames          = *(SDK::TNameEntryArray**)(base + OFF_GName_Data);
-    g_world                     = *(SDK::UWorld**)(base + OFF_GWorld_Data);
+// ══════════════════════════════════════════════════════════════════
+// Safe Memory & Pointer Validation (iOS arm64 / arm64e)
+// ══════════════════════════════════════════════════════════════════
+static inline uintptr_t strip_ptr(uintptr_t ptr) {
+    return ptr & 0x000000FFFFFFFFFFULL;
+}
+
+static inline bool is_valid_ptr(uintptr_t ptr) {
+    uintptr_t clean = strip_ptr(ptr);
+    return (clean >= 0x100000000ULL && clean <= 0x000000FFFFFFFFFFULL && (clean & 0x3ULL) == 0);
+}
+
+static inline uintptr_t ue_slide(void) {
+    if (!g_slide_init) {
+        g_slide = static_cast<uintptr_t>(_dyld_get_image_vmaddr_slide(0));
+        g_slide_init = true;
+    }
+    return g_slide;
+}
+
+template <typename T>
+static inline bool safe_read(uintptr_t addr, T& out) {
+    uintptr_t clean = strip_ptr(addr);
+    if (clean < 0x100000000ULL || clean > 0x000000FFFFFFFFFFULL) return false;
+    vm_size_t out_size = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(),
+        static_cast<vm_address_t>(clean),
+        sizeof(T),
+        reinterpret_cast<vm_address_t>(&out),
+        &out_size
+    );
+    return (kr == KERN_SUCCESS && out_size == sizeof(T));
+}
+
+static bool safe_read_cstr(uintptr_t addr, char* dst, size_t max_len) {
+    if (!dst || max_len < 2) return false;
+    dst[0] = '\0';
+    uintptr_t clean = strip_ptr(addr);
+    if (clean < 0x100000000ULL || clean > 0x000000FFFFFFFFFFULL) return false;
+
+    size_t to_read = max_len - 1;
+    vm_size_t out_size = 0;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(),
+        static_cast<vm_address_t>(clean),
+        to_read,
+        reinterpret_cast<vm_address_t>(dst),
+        &out_size
+    );
+    if (kr != KERN_SUCCESS && to_read > 32) {
+        kr = vm_read_overwrite(
+            mach_task_self(),
+            static_cast<vm_address_t>(clean),
+            32,
+            reinterpret_cast<vm_address_t>(dst),
+            &out_size
+        );
+    }
+    if (kr != KERN_SUCCESS || out_size == 0) {
+        dst[0] = '\0';
+        return false;
+    }
+    dst[out_size] = '\0';
+    return dst[0] != '\0';
+}
+
+static bool is_valid_uobject_ptr(uintptr_t addr) {
+    if (!is_valid_ptr(addr)) return false;
+    uintptr_t vtable = 0;
+    uintptr_t cls    = 0;
+    // UObject layout (0x28): +0x00 VTable, +0x10 ClassPrivate
+    if (!safe_read(addr + 0x00, vtable) || !is_valid_ptr(vtable)) return false;
+    if (!safe_read(addr + 0x10, cls)    || !is_valid_ptr(cls))    return false;
+    return true;
+}
+
+static bool is_valid_name_array(uintptr_t addr) {
+    if (!is_valid_ptr(addr)) return false;
+    uintptr_t first_chunk = 0;
+    int32_t   num_elems   = 0;
+    int32_t   num_chunks  = 0;
+    // TStaticIndirectArrayThreadSafeRead<FNameEntry, 2M, 16384>:
+    // Chunks[128] = 0x400, NumElements = +0x400, NumChunks = +0x404
+    if (!safe_read(addr + 0x000, first_chunk) || !is_valid_ptr(first_chunk)) return false;
+    if (!safe_read(addr + 0x400, num_elems))  return false;
+    if (!safe_read(addr + 0x404, num_chunks)) return false;
+    return (num_elems > 100 && num_elems < 2000000 && num_chunks > 0 && num_chunks <= 128);
+}
+
+static bool is_valid_actor_tarray(uintptr_t addr, RawTArray& out_arr) {
+    if (!is_valid_ptr(addr)) return false;
+    if (!safe_read(addr, out_arr)) return false;
+    if (!is_valid_ptr(out_arr.Data)) return false;
+    if (out_arr.Count <= 0 || out_arr.Count > 16384) return false;
+    if (out_arr.Max < out_arr.Count || out_arr.Max > 65536) return false;
+    return true;
 }
 
 static bool is_default_object(const SDK::UObject* obj) {
     if (!obj) return true;
     std::string name = obj->GetName();
-    return name.rfind("Default__", 0) == 0;
+    return name.empty() || name.rfind("Default__", 0) == 0;
+}
+
+static bool is_player_class(SDK::UClass* cls) {
+    uintptr_t key = strip_ptr(reinterpret_cast<uintptr_t>(cls));
+    if (!is_valid_uobject_ptr(key)) return false;
+
+    size_t idx = (key >> 4) & (CLASS_CACHE_SIZE - 1);
+    for (size_t step = 0; step < 16; step++) {
+        auto& slot = g_class_cache[(idx + step) & (CLASS_CACHE_SIZE - 1)];
+        if (slot.cls_ptr == key && slot.state != 0) {
+            return slot.state == 2;
+        }
+        if (slot.state == 0) {
+            std::string clsName = cls->GetName();
+            bool match = (clsName != "Class") && (
+                clsName == "BRPlayerCharacterBase" ||
+                clsName == "STExtraPlayerCharacter" ||
+                clsName == "STExtraSimpleCharacter" ||
+                clsName.find("PlayerPawn") != std::string::npos ||
+                clsName.find("PlayerCharacter") != std::string::npos
+            );
+            slot.cls_ptr = key;
+            slot.state   = match ? 2 : 1;
+            return match;
+        }
+    }
+
+    std::string clsName = cls->GetName();
+    return (clsName != "Class") && (
+        clsName == "BRPlayerCharacterBase" ||
+        clsName == "STExtraPlayerCharacter" ||
+        clsName == "STExtraSimpleCharacter" ||
+        clsName.find("PlayerPawn") != std::string::npos ||
+        clsName.find("PlayerCharacter") != std::string::npos
+    );
 }
 
 // ══════════════════════════════════════════════════════════════════
-// SDK static member definitions & core methods
+// SFINAE Traits for Engine_classes.hpp Fast Paths
+// ══════════════════════════════════════════════════════════════════
+template <typename T, typename = void>
+struct has_persistent_level : std::false_type {};
+template <typename T>
+struct has_persistent_level<T, std::void_t<decltype(std::declval<T*>()->PersistentLevel)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_owning_gi : std::false_type {};
+template <typename T>
+struct has_owning_gi<T, std::void_t<decltype(std::declval<T*>()->OwningGameInstance)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_local_players : std::false_type {};
+template <typename T>
+struct has_local_players<T, std::void_t<decltype(std::declval<T*>()->LocalPlayers)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_player_ctrl : std::false_type {};
+template <typename T>
+struct has_player_ctrl<T, std::void_t<decltype(std::declval<T*>()->PlayerController)>> : std::true_type {};
+
+// ══════════════════════════════════════════════════════════════════
+// Encrypted Globals Resolution (GObjects, GNames, GWorld, Actors)
+// ══════════════════════════════════════════════════════════════════
+typedef uintptr_t (*DecryptFn_t)(uintptr_t);
+
+static void refresh_globals(void) {
+    uintptr_t slide = ue_slide();
+
+    // 1. Resolve GUObjectArray (supports direct struct or pointer-to-struct)
+    if (!SDK::UObject::GUObjectArray) {
+        uintptr_t obj_arr_addr = slide + VA_GUObjectArray;
+        if (is_valid_ptr(obj_arr_addr)) {
+            uintptr_t objects_ptr = 0;
+            int32_t   max_elems   = 0;
+            int32_t   num_elems   = 0;
+            if (safe_read(obj_arr_addr + 0x10, objects_ptr) &&
+                safe_read(obj_arr_addr + 0x18, max_elems) &&
+                safe_read(obj_arr_addr + 0x1C, num_elems) &&
+                is_valid_ptr(objects_ptr) && num_elems > 0 && num_elems <= max_elems) {
+                SDK::UObject::GUObjectArray = reinterpret_cast<SDK::FUObjectArray*>(obj_arr_addr);
+            } else {
+                uintptr_t deref_arr = 0;
+                if (safe_read(obj_arr_addr, deref_arr) && is_valid_ptr(deref_arr)) {
+                    SDK::UObject::GUObjectArray = reinterpret_cast<SDK::FUObjectArray*>(strip_ptr(deref_arr));
+                }
+            }
+        }
+    }
+
+    // 2. Resolve GNames via VA_GName_Func(VA_GName_Data)
+    if (!SDK::FName::GNames || !is_valid_name_array(reinterpret_cast<uintptr_t>(SDK::FName::GNames))) {
+        uintptr_t gname_data_addr = slide + VA_GName_Data;
+        uintptr_t probe = 0;
+        if (safe_read(gname_data_addr, probe) && probe != 0) {
+            auto decrypt_gnames = reinterpret_cast<DecryptFn_t>(slide + VA_GName_Func);
+            uintptr_t res = decrypt_gnames(gname_data_addr);
+
+            if (is_valid_name_array(res)) {
+                SDK::FName::GNames = reinterpret_cast<SDK::TNameEntryArray*>(strip_ptr(res));
+            } else {
+                uintptr_t inner = 0;
+                if (safe_read(res, inner) && is_valid_name_array(inner)) {
+                    SDK::FName::GNames = reinterpret_cast<SDK::TNameEntryArray*>(strip_ptr(inner));
+                }
+            }
+        }
+    }
+
+    // 3. Resolve GWorld via VA_GWorld_Func(VA_GWorld_Data)
+    SDK::UWorld* new_world = nullptr;
+    uintptr_t gworld_data_addr = slide + VA_GWorld_Data;
+    uintptr_t probe_w = 0;
+    if (safe_read(gworld_data_addr, probe_w) && probe_w != 0) {
+        auto decrypt_gworld = reinterpret_cast<DecryptFn_t>(slide + VA_GWorld_Func);
+        uintptr_t res = decrypt_gworld(gworld_data_addr);
+
+        if (is_valid_uobject_ptr(res)) {
+            new_world = reinterpret_cast<SDK::UWorld*>(strip_ptr(res));
+        } else {
+            uintptr_t inner = 0;
+            if (safe_read(res, inner) && is_valid_uobject_ptr(inner)) {
+                new_world = reinterpret_cast<SDK::UWorld*>(strip_ptr(inner));
+            }
+        }
+    }
+
+    if (reinterpret_cast<uintptr_t>(new_world) != g_cache_world) {
+        g_cache_world = reinterpret_cast<uintptr_t>(new_world);
+        g_cached_pc   = nullptr;
+        reset_class_cache();
+    }
+    g_world = new_world;
+}
+
+static bool get_decrypted_actors(RawTArray& out_arr) {
+#if USE_ACTOR_ARRAY_DECRYPT
+    if constexpr (has_persistent_level<SDK::UWorld>::value) {
+        if (!g_world || !is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(g_world))) return false;
+
+        uintptr_t level_addr = 0;
+        if (!safe_read(reinterpret_cast<uintptr_t>(&g_world->PersistentLevel), level_addr) ||
+            !is_valid_uobject_ptr(level_addr)) {
+            return false;
+        }
+        level_addr = strip_ptr(level_addr);
+
+        uintptr_t enc_arg = level_addr + OFF_LEVEL_ACTORS_ENC;
+        uintptr_t probe = 0;
+        if (!safe_read(enc_arg, probe) || probe == 0) return false;
+
+        auto decrypt_actors = reinterpret_cast<DecryptFn_t>(ue_slide() + VA_ActorArray_Func);
+        uintptr_t res = decrypt_actors(enc_arg);
+
+        if (is_valid_actor_tarray(res, out_arr)) {
+            return true;
+        }
+        uintptr_t inner = 0;
+        if (safe_read(res, inner) && is_valid_actor_tarray(inner, out_arr)) {
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
+static SDK::APlayerController* get_local_pc_from_world(void) {
+    if constexpr (has_owning_gi<SDK::UWorld>::value) {
+        if (!g_world || !is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(g_world))) return nullptr;
+
+        uintptr_t gi_addr = 0;
+        if (!safe_read(reinterpret_cast<uintptr_t>(&g_world->OwningGameInstance), gi_addr) ||
+            !is_valid_uobject_ptr(gi_addr)) {
+            return nullptr;
+        }
+        auto* gi = reinterpret_cast<SDK::UGameInstance*>(strip_ptr(gi_addr));
+
+        if constexpr (has_local_players<SDK::UGameInstance>::value) {
+            RawTArray lp_arr{};
+            if (!safe_read(reinterpret_cast<uintptr_t>(&gi->LocalPlayers), lp_arr)) return nullptr;
+            if (!is_valid_ptr(lp_arr.Data) || lp_arr.Count <= 0 || lp_arr.Count > 16) return nullptr;
+
+            uintptr_t lp0_addr = 0;
+            if (!safe_read(lp_arr.Data, lp0_addr) || !is_valid_uobject_ptr(lp0_addr)) return nullptr;
+            auto* lp0 = reinterpret_cast<SDK::ULocalPlayer*>(strip_ptr(lp0_addr));
+
+            if constexpr (has_player_ctrl<SDK::ULocalPlayer>::value) {
+                uintptr_t pc_addr = 0;
+                if (safe_read(reinterpret_cast<uintptr_t>(&lp0->PlayerController), pc_addr) &&
+                    is_valid_uobject_ptr(pc_addr)) {
+                    return reinterpret_cast<SDK::APlayerController*>(strip_ptr(pc_addr));
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+// ══════════════════════════════════════════════════════════════════
+// SDK Static Definitions & Core Methods
 // ══════════════════════════════════════════════════════════════════
 namespace SDK {
 
@@ -51,15 +362,40 @@ namespace SDK {
 
     std::string UObject::GetName() const {
         if (!FName::GNames) return "";
-        int32_t idx = NamePrivate.ComparisonIndex;
-        if (idx < 0 || static_cast<size_t>(idx) >= FName::GNames->Num()) return "";
-        const FNameEntry* entry = (*FName::GNames)[idx];
-        if (!entry) return "";
 
-        std::string name(entry->GetAnsiName());
-        if (NamePrivate.Number > 0) {
-            name += '_' + std::to_string(NamePrivate.Number);
+        int32_t idx = 0;
+        if (!safe_read(reinterpret_cast<uintptr_t>(&NamePrivate.ComparisonIndex), idx)) return "";
+        if (idx <= 0 || static_cast<size_t>(idx) >= FName::GNames->Num()) return "";
+
+        uintptr_t gnames_base = reinterpret_cast<uintptr_t>(FName::GNames);
+        int32_t chunk_idx  = idx / 16384;
+        int32_t within_idx = idx % 16384;
+        if (chunk_idx < 0 || chunk_idx >= 128) return "";
+
+        uintptr_t chunk_ptr = 0;
+        if (!safe_read(gnames_base + static_cast<uintptr_t>(chunk_idx) * sizeof(void*), chunk_ptr) ||
+            !is_valid_ptr(chunk_ptr)) {
+            return "";
         }
+
+        uintptr_t entry_ptr = 0;
+        if (!safe_read(chunk_ptr + static_cast<uintptr_t>(within_idx) * sizeof(void*), entry_ptr) ||
+            !is_valid_ptr(entry_ptr)) {
+            return "";
+        }
+
+        const auto* entry = reinterpret_cast<const FNameEntry*>(strip_ptr(entry_ptr));
+        char buf[128];
+        if (!safe_read_cstr(reinterpret_cast<uintptr_t>(entry->GetAnsiName()), buf, sizeof(buf))) {
+            return "";
+        }
+
+        std::string name(buf);
+        int32_t number = 0;
+        if (safe_read(reinterpret_cast<uintptr_t>(&NamePrivate.Number), number) && number > 0) {
+            name += '_' + std::to_string(number);
+        }
+
         auto pos = name.rfind('/');
         if (pos != std::string::npos) {
             name = name.substr(pos + 1);
@@ -69,9 +405,12 @@ namespace SDK {
 
     std::string UObject::GetFullName() const {
         std::string name;
-        if (ClassPrivate != nullptr) {
+        if (ClassPrivate != nullptr && is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(ClassPrivate))) {
             std::string temp;
-            for (auto p = OuterPrivate; p; p = p->OuterPrivate) {
+            int depth = 0;
+            for (auto p = OuterPrivate;
+                 p && depth < 16 && is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(p));
+                 p = p->OuterPrivate, ++depth) {
                 temp = p->GetName() + "." + temp;
             }
             name = ClassPrivate->GetName();
@@ -84,10 +423,11 @@ namespace SDK {
 
     bool UObject::IsA(UClass* cmp) const {
         if (!cmp) return false;
-        for (auto super = ClassPrivate; super; super = static_cast<UClass*>(super->SuperStruct)) {
-            if (super == cmp) {
-                return true;
-            }
+        int depth = 0;
+        for (auto super = ClassPrivate;
+             super && depth < 32 && is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(super));
+             super = static_cast<UClass*>(super->SuperStruct), ++depth) {
+            if (super == cmp) return true;
         }
         return false;
     }
@@ -95,53 +435,84 @@ namespace SDK {
     bool FWeakObjectPtr::IsValid() const {
         if (ObjectSerialNumber == 0 || ObjectIndex < 0) return false;
         if (!UObject::GUObjectArray) return false;
-        auto item = UObject::GetGlobalObjects().GetItemByIndex(ObjectIndex);
-        if (!item) return false;
+        auto* item = UObject::GetGlobalObjects().GetItemByIndex(ObjectIndex);
+        if (!item || !is_valid_ptr(reinterpret_cast<uintptr_t>(item))) return false;
         if (!SerialNumbersMatch(item)) return false;
         return !(item->IsUnreachable() || item->IsPendingKill());
     }
 
     UObject* FWeakObjectPtr::Get() const {
         if (IsValid()) {
-            auto item = UObject::GetGlobalObjects().GetItemByIndex(ObjectIndex);
-            if (item) return item->Object;
+            auto* item = UObject::GetGlobalObjects().GetItemByIndex(ObjectIndex);
+            if (item && is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(item->Object))) {
+                return item->Object;
+            }
         }
         return nullptr;
     }
 }
 
 // ══════════════════════════════════════════════════════════════════
-// Public C API
+// Public C ABI (used by bindings.c / overlay.mm / menu.mm)
 // ══════════════════════════════════════════════════════════════════
 extern "C" {
 
     void sdk_init(void) {
+        g_cached_pc = nullptr;
+        reset_class_cache();
         refresh_globals();
     }
 
     int sdk_check_ready(void) {
         refresh_globals();
         if (!SDK::UObject::GUObjectArray || !SDK::FName::GNames) return 0;
-        if (SDK::UObject::GetGlobalObjects().Num() < 100) return 0;
+        int32_t num = SDK::UObject::GetGlobalObjects().Num();
+        if (num < 100 || num > 2000000) return 0;
         return 1;
     }
 
-    // ───────────────────────────────────────────────────────────
-    // Get local player pawn via live PlayerController instance
-    // ───────────────────────────────────────────────────────────
-    void* sdk_get_local_pawn(void) {
-        if (!sdk_check_ready()) return nullptr;
+    void* sdk_get_world(void) {
+        refresh_globals();
+        return g_world;
+    }
 
+    void* sdk_get_local_controller(void) {
+        if (!sdk_check_ready()) {
+            g_cached_pc = nullptr;
+            return nullptr;
+        }
+
+        // 1. O(1) fast path via UWorld -> OwningGameInstance -> LocalPlayers[0]
+        if (SDK::APlayerController* world_pc = get_local_pc_from_world()) {
+            g_cached_pc = world_pc;
+            return world_pc;
+        }
+
+        // 2. O(1) cached live PlayerController check
+        if (g_cached_pc && is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(g_cached_pc))) {
+            int32_t idx = -1;
+            if (safe_read(reinterpret_cast<uintptr_t>(&g_cached_pc->InternalIndex), idx) && idx >= 0) {
+                auto* item = SDK::UObject::GetGlobalObjects().GetItemByIndex(idx);
+                if (item && is_valid_ptr(reinterpret_cast<uintptr_t>(item)) &&
+                    item->Object == g_cached_pc &&
+                    !item->IsUnreachable() && !item->IsPendingKill()) {
+                    return g_cached_pc;
+                }
+            }
+        }
+        g_cached_pc = nullptr;
+
+        // 3. Fallback scan via GUObjectArray
         auto& objs = SDK::UObject::GetGlobalObjects();
         int32_t total = objs.Num();
 
         for (int32_t i = 0; i < total; i++) {
             auto* item = objs.GetItemByIndex(i);
-            if (!item || !item->Object) continue;
+            if (!item || !is_valid_ptr(reinterpret_cast<uintptr_t>(item))) continue;
             if (item->IsUnreachable() || item->IsPendingKill()) continue;
 
             SDK::UObject* obj = item->Object;
-            if (!obj->ClassPrivate) continue;
+            if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(obj))) continue;
 
             std::string clsName = obj->ClassPrivate->GetName();
             if (clsName == "Class") continue;
@@ -149,109 +520,172 @@ extern "C" {
             if (is_default_object(obj)) continue;
 
             auto* pc = static_cast<SDK::APlayerController*>(obj);
-            if (pc->AcknowledgedPawn) {
-                return pc->AcknowledgedPawn;
+            uintptr_t pawn_addr = 0;
+            if (safe_read(reinterpret_cast<uintptr_t>(&pc->AcknowledgedPawn), pawn_addr) &&
+                is_valid_uobject_ptr(pawn_addr)) {
+                g_cached_pc = pc;
+                return pc;
             }
         }
         return nullptr;
     }
 
-    // ───────────────────────────────────────────────────────────
-    // Get all live player character pawns
-    // ───────────────────────────────────────────────────────────
+    void* sdk_get_local_pawn(void) {
+        auto* pc = static_cast<SDK::APlayerController*>(sdk_get_local_controller());
+        if (!pc) return nullptr;
+
+        uintptr_t pawn_addr = 0;
+        if (safe_read(reinterpret_cast<uintptr_t>(&pc->AcknowledgedPawn), pawn_addr) &&
+            is_valid_uobject_ptr(pawn_addr)) {
+            return reinterpret_cast<void*>(strip_ptr(pawn_addr));
+        }
+        return nullptr;
+    }
+
     int sdk_get_all_players(void** outArray, int maxCount) {
         if (!outArray || maxCount <= 0) return 0;
         if (!sdk_check_ready()) return 0;
 
         int count = 0;
+
+        // 1. Ultra-fast path: decrypted ULevel->Actors via VA_ActorArray_Func
+        RawTArray actors{};
+        if (get_decrypted_actors(actors)) {
+            int32_t limit = actors.Count < 4096 ? actors.Count : 4096;
+            for (int32_t i = 0; i < limit && count < maxCount; i++) {
+                uintptr_t actor_addr = 0;
+                if (!safe_read(actors.Data + static_cast<uintptr_t>(i) * sizeof(void*), actor_addr)) continue;
+                if (!is_valid_uobject_ptr(actor_addr)) continue;
+
+                auto* obj = reinterpret_cast<SDK::UObject*>(strip_ptr(actor_addr));
+                if (!is_player_class(obj->ClassPrivate)) continue;
+                outArray[count++] = obj;
+            }
+            return count;
+        }
+
+        // 2. Automatic fallback: scan GUObjectArray if ActorArray is not ready
         auto& objs = SDK::UObject::GetGlobalObjects();
         int32_t total = objs.Num();
 
         for (int32_t i = 0; i < total && count < maxCount; i++) {
             auto* item = objs.GetItemByIndex(i);
-            if (!item || !item->Object) continue;
+            if (!item || !is_valid_ptr(reinterpret_cast<uintptr_t>(item))) continue;
             if (item->IsUnreachable() || item->IsPendingKill()) continue;
 
             SDK::UObject* obj = item->Object;
-            if (!obj->ClassPrivate) continue;
+            if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(obj))) continue;
+            if (!is_player_class(obj->ClassPrivate)) continue;
+            if (is_default_object(obj)) continue;
 
-            std::string clsName = obj->ClassPrivate->GetName();
-            if (clsName == "Class") continue;
-
-            if (clsName == "BRPlayerCharacterBase" ||
-                clsName == "STExtraPlayerCharacter" ||
-                clsName == "STExtraSimpleCharacter" ||
-                clsName.find("PlayerPawn") != std::string::npos ||
-                clsName.find("PlayerCharacter") != std::string::npos) {
-                if (is_default_object(obj)) continue;
-                outArray[count++] = obj;
-            }
+            outArray[count++] = obj;
         }
         return count;
     }
 
-    // ───────────────────────────────────────────────────────────
-    // Get actor location via RootComponent->RelativeLocation
-    // ───────────────────────────────────────────────────────────
     void sdk_get_actor_location(void* actor, float out[3]) {
         out[0] = out[1] = out[2] = 0.0f;
-        if (!actor) return;
+        if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(actor))) return;
 
         auto* a = static_cast<SDK::AActor*>(actor);
-        if (!a->RootComponent) return;
+        uintptr_t root_addr = 0;
+        if (!safe_read(reinterpret_cast<uintptr_t>(&a->RootComponent), root_addr) ||
+            !is_valid_uobject_ptr(root_addr)) {
+            return;
+        }
 
-        SDK::FVector loc = a->RootComponent->RelativeLocation;
-        out[0] = loc.X;
-        out[1] = loc.Y;
-        out[2] = loc.Z;
+        auto* root = reinterpret_cast<SDK::USceneComponent*>(strip_ptr(root_addr));
+        SDK::FVector loc{};
+        if (safe_read(reinterpret_cast<uintptr_t>(&root->RelativeLocation), loc) &&
+            std::isfinite(loc.X) && std::isfinite(loc.Y) && std::isfinite(loc.Z)) {
+            out[0] = loc.X;
+            out[1] = loc.Y;
+            out[2] = loc.Z;
+        }
     }
 
-    // ───────────────────────────────────────────────────────────
-    // Get pawn's controller ControlRotation
-    // ───────────────────────────────────────────────────────────
+    float sdk_get_distance(void* actorA, void* actorB) {
+        float a[3], b[3];
+        sdk_get_actor_location(actorA, a);
+        sdk_get_actor_location(actorB, b);
+        float dx = a[0] - b[0];
+        float dy = a[1] - b[1];
+        float dz = a[2] - b[2];
+        return std::sqrt(dx * dx + dy * dy + dz * dz) * 0.01f; // UE units -> meters
+    }
+
+    void sdk_get_actor_name(void* actor, char* outBuf, int bufSize) {
+        if (!outBuf || bufSize <= 0) return;
+        outBuf[0] = '\0';
+        if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(actor))) return;
+
+        std::string name = static_cast<SDK::UObject*>(actor)->GetName();
+        if (!name.empty()) {
+            std::strncpy(outBuf, name.c_str(), static_cast<size_t>(bufSize - 1));
+            outBuf[bufSize - 1] = '\0';
+        }
+    }
+
     void sdk_get_control_rotation(void* pawn, float out[3]) {
         out[0] = out[1] = out[2] = 0.0f;
-        if (!pawn) return;
+        if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pawn))) return;
 
         auto* p = static_cast<SDK::APawn*>(pawn);
-        if (!p->Controller) return;
+        uintptr_t ctrl_addr = 0;
+        if (!safe_read(reinterpret_cast<uintptr_t>(&p->Controller), ctrl_addr) ||
+            !is_valid_uobject_ptr(ctrl_addr)) {
+            return;
+        }
 
-        auto* ctrl = static_cast<SDK::AController*>(p->Controller);
-        SDK::FRotator r = ctrl->ControlRotation;
-        out[0] = r.Pitch;
-        out[1] = r.Yaw;
-        out[2] = r.Roll;
+        auto* ctrl = reinterpret_cast<SDK::AController*>(strip_ptr(ctrl_addr));
+        SDK::FRotator rot{};
+        if (safe_read(reinterpret_cast<uintptr_t>(&ctrl->ControlRotation), rot) &&
+            std::isfinite(rot.Pitch) && std::isfinite(rot.Yaw) && std::isfinite(rot.Roll)) {
+            out[0] = rot.Pitch;
+            out[1] = rot.Yaw;
+            out[2] = rot.Roll;
+        }
     }
 
-    // ───────────────────────────────────────────────────────────
-    // Set pawn's controller ControlRotation (aimbot write)
-    // ───────────────────────────────────────────────────────────
     void sdk_set_control_rotation(void* pawn, float pitch, float yaw, float roll) {
-        if (!pawn) return;
+        if (!std::isfinite(pitch) || !std::isfinite(yaw) || !std::isfinite(roll)) return;
+        if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pawn))) return;
 
         auto* p = static_cast<SDK::APawn*>(pawn);
-        if (!p->Controller) return;
+        uintptr_t ctrl_addr = 0;
+        if (!safe_read(reinterpret_cast<uintptr_t>(&p->Controller), ctrl_addr) ||
+            !is_valid_uobject_ptr(ctrl_addr)) {
+            return;
+        }
 
-        auto* ctrl = static_cast<SDK::AController*>(p->Controller);
+        auto* ctrl = reinterpret_cast<SDK::AController*>(strip_ptr(ctrl_addr));
         ctrl->ControlRotation.Pitch = pitch;
         ctrl->ControlRotation.Yaw   = yaw;
         ctrl->ControlRotation.Roll  = roll;
     }
 
-    // ───────────────────────────────────────────────────────────
-    // Get pawn's player state
-    // ───────────────────────────────────────────────────────────
     void* sdk_get_player_state(void* pawn) {
-        if (!pawn) return nullptr;
+        if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pawn))) return nullptr;
+
         auto* p = static_cast<SDK::APawn*>(pawn);
-        return p->PlayerState;
+        uintptr_t ps_addr = 0;
+        if (safe_read(reinterpret_cast<uintptr_t>(&p->PlayerState), ps_addr) &&
+            is_valid_uobject_ptr(ps_addr)) {
+            return reinterpret_cast<void*>(strip_ptr(ps_addr));
+        }
+        return nullptr;
     }
 
-    // ───────────────────────────────────────────────────────────
-    // Is pawn alive?
-    // ───────────────────────────────────────────────────────────
     int sdk_is_alive(void* pawn) {
-        if (!pawn) return 0;
+        if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pawn))) return 0;
+        int32_t idx = -1;
+        if (!safe_read(reinterpret_cast<uintptr_t>(&static_cast<SDK::UObject*>(pawn)->InternalIndex), idx) ||
+            idx < 0 || !SDK::UObject::GUObjectArray) {
+            return 0;
+        }
+        auto* item = SDK::UObject::GetGlobalObjects().GetItemByIndex(idx);
+        if (!item || !is_valid_ptr(reinterpret_cast<uintptr_t>(item))) return 0;
+        if (item->IsUnreachable() || item->IsPendingKill()) return 0;
         return 1;
     }
 
