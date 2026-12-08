@@ -1,3 +1,6 @@
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
 #include "widgets.h"
 #include <stdlib.h>
 #include <string.h>
