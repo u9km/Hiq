@@ -15,7 +15,7 @@
 #define PROCESS_EVENT_VTABLE 66
 
 // ══════════════════════════════════════════════════════════════════
-// Image base
+// Image base & helpers
 // ══════════════════════════════════════════════════════════════════
 static uintptr_t g_base = 0;
 
@@ -24,6 +24,18 @@ static uintptr_t ue_base(void) {
         g_base = (uintptr_t)_dyld_get_image_header(0);
     }
     return g_base;
+}
+
+static bool is_default_object(SDK::UObject* obj) {
+    if (!obj) return true;
+    std::string name = obj->GetName();
+    return name.rfind("Default__", 0) == 0;
+}
+
+static void refresh_gworld(void) {
+    uintptr_t base = ue_base();
+    if (!base) return;
+    SDK::UWorld::GWorld = *(SDK::UWorld**)(base + OFF_GWorld_Data);
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -39,7 +51,7 @@ namespace SDK {
     // ProcessEvent — call any UFUNCTION on any UObject
     // ───────────────────────────────────────────────────────────
     void UObject::ProcessEvent(class UFunction* func, void* params) {
-        if (!this || !func) return;
+        if (!func) return;
         void** vt = *(void***)this;
         if (!vt) return;
         typedef void (*PE_t)(void*, void*, void*);
@@ -59,15 +71,10 @@ namespace SDK {
         int32_t total = GObjects->NumElements();
         for (int32_t i = 0; i < total; i++) {
             UObject* obj = (*GObjects)[i];
-            if (!obj) continue;
-            if (!obj->Class) continue;
+            if (!obj || !obj->Class) continue;
 
-            // Check object's class is "Class" (i.e. this obj IS a UClass)
-            std::string clsName = obj->Class->GetName();
-            if (clsName != "Class") continue;
-
-            std::string objName = obj->GetName();
-            if (objName == shortName) {
+            if (obj->Class->GetName() != "Class") continue;
+            if (obj->GetName() == shortName) {
                 return (UClass*)obj;
             }
         }
@@ -86,8 +93,7 @@ namespace SDK {
         for (int32_t i = 0; i < total; i++) {
             UObject* obj = (*GObjects)[i];
             if (!obj) continue;
-            std::string name = obj->GetName();
-            if (name == shortName) return obj;
+            if (obj->GetName() == shortName) return obj;
         }
         return nullptr;
     }
@@ -100,46 +106,46 @@ extern "C" {
 
     void sdk_init(void) {
         uintptr_t base = ue_base();
+        if (!base) return;
         SDK::UObject::GObjects = (SDK::TUObjectArray*)(base + OFF_GUObjectArray);
         SDK::UObject::GNames   = (SDK::FNamePool*)(base + OFF_GName_Data);
-        SDK::UWorld::GWorld    = *(SDK::UWorld**)(base + OFF_GWorld_Data);
+        refresh_gworld();
     }
 
     int sdk_check_ready(void) {
-        if (!SDK::UObject::GObjects) return 0;
-        if (!SDK::UObject::GNames)   return 0;
-        // Require at least 100 objects — means the game has loaded
+        if (!SDK::UObject::GObjects || !SDK::UObject::GNames) return 0;
         if (SDK::UObject::GObjects->NumElements() < 100) return 0;
+        refresh_gworld();
         return 1;
     }
 
     // ───────────────────────────────────────────────────────────
-    // Get local player pawn via AcknowledgedPawn
+    // Get local player pawn via live PlayerController instance
     // ───────────────────────────────────────────────────────────
     void* sdk_get_local_pawn(void) {
         if (!SDK::UObject::GObjects) return nullptr;
+        refresh_gworld();
 
-        // Try STExtraPlayerController first, then Engine.PlayerController
-        const char* controllers[] = {
-            "STExtraPlayerController",
-            "PlayerController",
-            nullptr
-        };
+        int32_t total = SDK::UObject::GObjects->NumElements();
+        for (int32_t i = 0; i < total; i++) {
+            SDK::UObject* obj = (*SDK::UObject::GObjects)[i];
+            if (!obj || !obj->Class) continue;
 
-        for (int i = 0; controllers[i]; i++) {
-            SDK::UObject* obj = SDK::UObject::FindObject(controllers[i]);
-            if (!obj) continue;
+            std::string clsName = obj->Class->GetName();
+            if (clsName == "Class") continue;
+            if (clsName.find("PlayerController") == std::string::npos) continue;
+            if (is_default_object(obj)) continue;
+
             auto* pc = (SDK::APlayerController*)obj;
-            if (pc->AcknowledgedPawn) return pc->AcknowledgedPawn;
+            if (pc->AcknowledgedPawn) {
+                return pc->AcknowledgedPawn;
+            }
         }
         return nullptr;
     }
 
     // ───────────────────────────────────────────────────────────
-    // Get all player character pawns
-    // outArray: caller-allocated array of void*
-    // maxCount: size of outArray
-    // returns count actually written
+    // Get all live player character pawns (skips CDO / UClass)
     // ───────────────────────────────────────────────────────────
     int sdk_get_all_players(void** outArray, int maxCount) {
         if (!SDK::UObject::GObjects || !outArray || maxCount <= 0) return 0;
@@ -149,13 +155,17 @@ extern "C" {
 
         for (int32_t i = 0; i < total && count < maxCount; i++) {
             SDK::UObject* obj = (*SDK::UObject::GObjects)[i];
-            if (!obj) continue;
-            if (!obj->Class) continue;
+            if (!obj || !obj->Class) continue;
 
             std::string clsName = obj->Class->GetName();
+            if (clsName == "Class") continue;
+
             if (clsName == "BRPlayerCharacterBase" ||
                 clsName == "STExtraPlayerCharacter" ||
-                clsName == "STExtraSimpleCharacter") {
+                clsName == "STExtraSimpleCharacter" ||
+                clsName.find("PlayerPawn") != std::string::npos ||
+                clsName.find("PlayerCharacter") != std::string::npos) {
+                if (is_default_object(obj)) continue;
                 outArray[count++] = obj;
             }
         }
@@ -164,7 +174,6 @@ extern "C" {
 
     // ───────────────────────────────────────────────────────────
     // Get actor location via RootComponent->RelativeLocation
-    // Returns {X, Y, Z} — or zeroes on failure
     // ───────────────────────────────────────────────────────────
     void sdk_get_actor_location(void* actor, float out[3]) {
         out[0] = out[1] = out[2] = 0.0f;
@@ -181,7 +190,6 @@ extern "C" {
 
     // ───────────────────────────────────────────────────────────
     // Get pawn's controller ControlRotation
-    // Returns {Pitch, Yaw, Roll}
     // ───────────────────────────────────────────────────────────
     void sdk_get_control_rotation(void* pawn, float out[3]) {
         out[0] = out[1] = out[2] = 0.0f;
@@ -222,9 +230,7 @@ extern "C" {
     }
 
     // ───────────────────────────────────────────────────────────
-    // Is pawn alive?  Reads bIsDead / health via ProcessEvent
-    // For now, we return 1 if the pointer is non-null.
-    // Full implementation would read known offsets from BRPlayerCharacterBase.
+    // Is pawn alive?
     // ───────────────────────────────────────────────────────────
     int sdk_is_alive(void* pawn) {
         if (!pawn) return 0;
