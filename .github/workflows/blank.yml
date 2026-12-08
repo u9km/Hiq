@@ -32,6 +32,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Verify repository structure (Fail-Fast)
         run: |
@@ -75,16 +77,16 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: 'pip'
 
-      - name: Restore caches (ldid, iOS SDK, Lua)
+      - name: Restore caches (ldid, iOS SDK, Lua, pip)
         uses: actions/cache@v4
         with:
           path: |
             /tmp/ldid-bin
             /tmp/theos-sdks
             /tmp/lua-5.4.6
-          key: nyx-deps-${{ runner.os }}-ios16.5-lua5.4.6-v3
+            ~/.cache/pip
+          key: nyx-deps-${{ runner.os }}-ios16.5-lua5.4.6-zig${{ env.ZIG_VERSION }}-v4
           restore-keys: |
             nyx-deps-${{ runner.os }}-
 
