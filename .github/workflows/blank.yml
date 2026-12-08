@@ -71,13 +71,14 @@ jobs:
           test -n "$HDR" || (echo "No SDK headers found in sdk.zip" && exit 1)
           HDR_DIR=$(dirname "$HDR")
           cp -R "$HDR_DIR"/. src/SDK/
-          python3 -c 'import pathlib; d=pathlib.Path("src/SDK"); f=next(d.glob("*Basic.hpp"),None) or next(d.glob("*Engine_classes.hpp"),None); pref=f.name.replace("Basic.hpp","").replace("Engine_classes.hpp","") if f else None; print("Detected SDK prefix:", repr(pref)); p=pathlib.Path("src/SDK_NYX.hpp"); (pref is not None and not (d/"PUBGM_Basic.hpp").exists()) and p.write_text(p.read_text(errors="ignore").replace("SDK/PUBGM_", "SDK/" + pref))'
+          ls -la src/SDK/*Basic* || true
+          python3 -c 'import pathlib; d=pathlib.Path("src/SDK"); ec=next(d.glob("*Engine_classes.hpp"),None); bf=next(d.glob("*Basic.hpp"),None); pref=(ec.name.replace("Engine_classes.hpp","") if ec else (bf.name.replace("Basic.hpp","") if bf else "")); print("Prefix:", repr(pref), "Basic:", bf); (bf and pref and not (d/(pref+"Basic.hpp")).exists()) and (d/(pref+"Basic.hpp")).symlink_to(bf.name); p=pathlib.Path("src/SDK_NYX.hpp"); txt=p.read_text(errors="ignore"); (pref and not (d/"PUBGM_Basic.hpp").exists()) and p.write_text(txt.replace("PUBGM_", pref))'
           grep -n '#include' src/SDK_NYX.hpp || true
 
       - name: Sync Lua and Makefile
         run: |
           python3 -c 'import pathlib; p=pathlib.Path("src/main.mm"); s=pathlib.Path("script.lua"); t=p.read_text(); a="R\"NYX_LUA(\n"; b="\n)NYX_LUA\";"; i=t.find(a); j=t.find(b,i); s.exists() and i!=-1 and j!=-1 and p.write_text(t[:i+len(a)]+s.read_text(errors="ignore")+t[j:])'
-          printf 'TARGET := iphone:clang:latest:14.0\nARCHS := arm64\ninclude $(THEOS)/makefiles/common.mk\nTWEAK_NAME := NYXRuntime\nNYXRuntime_FILES := src/main.mm src/sdk_impl.c\nNYXRuntime_CFLAGS := -fno-modules -fobjc-arc -std=c++17 -x objective-c++ -O2 -fvisibility=hidden -I. -Isrc -Wno-unused-function -Wno-deprecated-declarations\nNYXRuntime_CCFLAGS := -fno-modules -std=c++17 -O2 -fvisibility=hidden -I. -Isrc\nNYXRuntime_OBJCCFLAGS := -fno-modules -fobjc-arc -std=c++17 -O2 -fvisibility=hidden -I. -Isrc -Wno-unused-function -Wno-deprecated-declarations\nNYXRuntime_FRAMEWORKS := Foundation\nNYXRuntime_LDFLAGS := -Wl,-dead_strip\ninclude $(THEOS_MAKE_PATH)/tweak.mk\n' > Makefile
+          printf 'TARGET := iphone:clang:latest:14.0\nARCHS := arm64\ninclude $(THEOS)/makefiles/common.mk\nTWEAK_NAME := NYXRuntime\nNYXRuntime_FILES := src/main.mm src/sdk_impl.c\nNYXRuntime_CFLAGS := -fno-modules -fobjc-arc -std=c++17 -x objective-c++ -O2 -fvisibility=hidden -I. -Isrc -Isrc/SDK -Wno-unused-function -Wno-deprecated-declarations\nNYXRuntime_CCFLAGS := -fno-modules -std=c++17 -O2 -fvisibility=hidden -I. -Isrc -Isrc/SDK\nNYXRuntime_OBJCCFLAGS := -fno-modules -fobjc-arc -std=c++17 -O2 -fvisibility=hidden -I. -Isrc -Isrc/SDK -Wno-unused-function -Wno-deprecated-declarations\nNYXRuntime_FRAMEWORKS := Foundation\nNYXRuntime_LDFLAGS := -Wl,-dead_strip\ninclude $(THEOS_MAKE_PATH)/tweak.mk\n' > Makefile
           printf 'Package: com.nyx.runtime\nName: NYXRuntime\nVersion: 1.0.0\nArchitecture: iphoneos-arm64\nDescription: Headless Lua Runtime\nMaintainer: NYX\nAuthor: NYX\nSection: Tweaks\n' > control
 
       - name: Build
