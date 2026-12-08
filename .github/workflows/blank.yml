@@ -16,7 +16,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # ---------- setup ----------
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -29,96 +28,77 @@ jobs:
             make git curl wget xxd dpkg-dev \
             build-essential libssl-dev
 
-      # ---------- caches ----------
+      # ═══════════════════════════════════════════════════════════
+      # KEY FIX: install zig here, symlink it to /usr/local/bin
+      # so make can find it via `command -v zig`
+      # ═══════════════════════════════════════════════════════════
+      - name: Install zig 0.13.0
+        run: |
+          set -e
+          pip install -q ziglang==0.13.0
+          ZIG=$(python3 -c "import ziglang,os;print(os.path.join(os.path.dirname(ziglang.__file__),'zig'))")
+          echo "zig at: $ZIG"
+          test -x "$ZIG" || { echo "ERROR: zig binary missing"; exit 1; }
+          sudo ln -sf "$ZIG" /usr/local/bin/zig
+          /usr/local/bin/zig version
+
       - name: Cache SDK
         uses: actions/cache@v4
-        id: sdk-cache
         with:
           path: /tmp/theos-sdks
           key: theos-sdk-ios16.5-v1
 
       - name: Cache ld64.lld
         uses: actions/cache@v4
-        id: lld-cache
         with:
           path: /tmp/lld-ext
           key: lld-ext-v1
 
       - name: Cache Lua source
         uses: actions/cache@v4
-        id: lua-cache
         with:
           path: /tmp/lua-5.4.6
           key: lua-5.4.6-v1
 
-      - name: Cache zig binaries
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/zig
-            ~/.local/lib/python3.11/site-packages/ziglang
-          key: zig-0.13.0-v1
-
-      # ---------- verify toolchain ----------
       - name: Verify toolchain
-        run: make check
+        run: |
+          echo "=== zig ==="
+          command -v zig
+          zig version
+          echo ""
+          echo "=== make ==="
+          make check
 
-      # ---------- build ----------
       - name: Build
         run: make -j$(nproc)
 
-      # ---------- verify output ----------
       - name: Verify dylib
         run: |
           set -e
           DYLIB=MeemoApp_vA1.dylib
           test -f "$DYLIB" || { echo "ERROR: $DYLIB not found"; exit 1; }
-
-          echo "=== file ==="
           file "$DYLIB"
-          echo ""
-          echo "=== size ==="
           ls -la "$DYLIB"
-          echo ""
-
-          # Mach-O header validation
           python3 - <<'EOF'
           import struct
           with open('MeemoApp_vA1.dylib','rb') as f:
               data = f.read()
-
           magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags = \
               struct.unpack('<IiiIIII', data[:28])
-
-          print(f'  magic      = 0x{magic:08x}  (expect 0xfeedfacf)')
-          print(f'  cputype    = 0x{cputype:08x}  (expect 0x0100000c = arm64)')
-          print(f'  filetype   = {filetype}  (expect 6 = MH_DYLIB)')
-          print(f'  ncmds      = {ncmds}')
-          print(f'  flags      = 0x{flags:08x}')
-          print(f'  total size = {len(data)} bytes')
-
-          assert magic == 0xfeedfacf,        f'not Mach-O 64-bit: 0x{magic:08x}'
-          assert cputype == 0x0100000c,      f'not arm64: 0x{cputype:08x}'
-          assert filetype == 6,              f'not dylib: {filetype}'
-          assert len(data) > 50000,          'output too small (link likely failed)'
-
-          # LC_CODE_SIGNATURE check (cmd=0x1d)
+          assert magic == 0xfeedfacf, f'not Mach-O: 0x{magic:08x}'
+          assert cputype == 0x0100000c, f'not arm64: 0x{cputype:08x}'
+          assert filetype == 6, f'not dylib: {filetype}'
+          assert len(data) > 50000, 'output too small'
           pos = 32
           found_sig = False
           for _ in range(ncmds):
               cmd, cmdsize = struct.unpack('<II', data[pos:pos+8])
-              if cmd == 0x1d:
-                  found_sig = True
-                  break
+              if cmd == 0x1d: found_sig = True; break
               pos += cmdsize
-          assert found_sig, 'LC_CODE_SIGNATURE missing (adhoc sign failed)'
-          print('  LC_CODE_SIGNATURE present ✓')
-
-          print('')
-          print('✓ valid arm64 Mach-O dylib with ad-hoc signature')
+          assert found_sig, 'LC_CODE_SIGNATURE missing'
+          print('✓ valid arm64 Mach-O dylib with signature')
           EOF
 
-      # ---------- upload ----------
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
