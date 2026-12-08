@@ -10,11 +10,15 @@
 typedef struct SDK_APawn SDK_APawn;
 typedef struct SDK_APlayerCharacter SDK_APlayerCharacter;
 
+#ifdef __cplusplus
 extern "C" {
+#endif
     void   sdk_init(void);
     void*  sdk_get_local_pawn(void);
     int    sdk_get_all_players(void** outArray, int maxCount);
+#ifdef __cplusplus
 }
+#endif
 
 // Actor userdata
 typedef struct { void* ptr; } ActorUD;
@@ -69,15 +73,20 @@ static void push_actor(lua_State* L, void* obj) {
 static int l_stub_false(lua_State* L) { lua_pushboolean(L, 0); return 1; }
 static int l_noop(lua_State* L) { (void)L; return 0; }
 
-static int l_slua_isvalid(lua_State* L) {
-    int ok = 0;
-    if (lua_isuserdata(L, 1)) {
-        void* p = *(void**)lua_touserdata(L, 1);
-        ok = (p != NULL);
-    } else if (!lua_isnil(L, 1)) {
-        ok = 1;
+static int check_obj_valid(lua_State* L, int idx) {
+    if (lua_islightuserdata(L, idx)) {
+        return lua_touserdata(L, idx) != NULL;
     }
-    lua_pushboolean(L, ok);
+    if (lua_isuserdata(L, idx)) {
+        void* ud = lua_touserdata(L, idx);
+        if (!ud || lua_rawlen(L, idx) < sizeof(void*)) return 0;
+        return (*(void**)ud) != NULL;
+    }
+    return !lua_isnil(L, idx);
+}
+
+static int l_slua_isvalid(lua_State* L) {
+    lua_pushboolean(L, check_obj_valid(L, 1));
     return 1;
 }
 
@@ -102,14 +111,7 @@ static int l_import(lua_State* L) {
 }
 
 static int l_game_isvalid(lua_State* L) {
-    int ok = 0;
-    if (lua_isuserdata(L, 1)) {
-        void* p = *(void**)lua_touserdata(L, 1);
-        ok = (p != NULL);
-    } else if (!lua_isnil(L, 1)) {
-        ok = 1;
-    }
-    lua_pushboolean(L, ok);
+    lua_pushboolean(L, check_obj_valid(L, 1));
     return 1;
 }
 
