@@ -1,4 +1,4 @@
-// src/bindings.c — Safe Lua 5.4 <-> SDK C ABI bindings + Custom Module Searcher
+// src/bindings.c — Safe Lua 5.4 <-> SDK C ABI bindings + Full GameLua Module Support
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
@@ -233,6 +233,12 @@ static int l_noop(lua_State* L) {
     return 0;
 }
 
+static int l_nyx_log_lua(lua_State* L) {
+    const char* msg = luaL_optstring(L, 1, "");
+    NyxLog("[Lua] %s", msg);
+    return 0;
+}
+
 static int check_obj_valid(lua_State* L, int idx) {
     if (lua_isnoneornil(L, idx)) return 0;
 
@@ -320,10 +326,100 @@ static int l_get_world(lua_State* L) {
 }
 
 // ══════════════════════════════════════════════════════════════════
+// GameLua Runtime Helpers (class, time_ticker, GamePlayTools, etc.)
+// ══════════════════════════════════════════════════════════════════
+static const char* k_lua_shims =
+    "local function make_class(classname, super)\n"
+    "  local cls = {}\n"
+    "  if type(classname) == 'table' and super == nil then\n"
+    "    super = classname\n"
+    "    classname = 'AnonymousClass'\n"
+    "  end\n"
+    "  cls.__cname = tostring(classname or 'Class')\n"
+    "  cls.__index = cls\n"
+    "  if type(super) == 'table' then\n"
+    "    cls.super = super\n"
+    "    setmetatable(cls, { __index = super, __call = function(c, ...) return c.New(...) end })\n"
+    "  else\n"
+    "    setmetatable(cls, { __call = function(c, ...) return c.New(...) end })\n"
+    "  end\n"
+    "  function cls.New(...)\n"
+    "    local obj = setmetatable({}, cls)\n"
+    "    if type(obj.ctor) == 'function' then obj:ctor(...)\n"
+    "    elseif type(obj.Initialize) == 'function' then obj:Initialize(...) end\n"
+    "    return obj\n"
+    "  end\n"
+    "  cls.new = cls.New\n"
+    "  return cls\n"
+    "end\n"
+    "_G.class = setmetatable({ New = make_class, new = make_class }, {\n"
+    "  __call = function(_, ...) return make_class(...) end\n"
+    "})\n"
+    "\n"
+    "local noop\n"
+    "noop = setmetatable({}, { __call = function() return nil end, __index = function() return noop end })\n"
+    "local function make_safe_module()\n"
+    "  return setmetatable({}, {\n"
+    "    __index = function(t, k)\n"
+    "      local fn = setmetatable({}, { __call = function() return nil end, __index = function() return noop end })\n"
+    "      rawset(t, k, fn)\n"
+    "      return fn\n"
+    "    end\n"
+    "  })\n"
+    "end\n"
+    "_G.__nyx_make_safe_module = make_safe_module\n"
+    "\n"
+    "local tickers = {}\n"
+    "local next_tk_id = 1\n"
+    "local function add_tk(a, b, c, ...)\n"
+    "  if a == _G.time_ticker then return add_tk(b, c, ...) end\n"
+    "  local interval, fn, args\n"
+    "  if type(a) == 'function' then\n"
+    "    interval = 0.05; fn = a; args = { b, c, ... }\n"
+    "  else\n"
+    "    interval = tonumber(a) or 0.05; fn = b; args = { c, ... }\n"
+    "  end\n"
+    "  if type(fn) ~= 'function' then return 0 end\n"
+    "  local id = next_tk_id; next_tk_id = next_tk_id + 1\n"
+    "  tickers[id] = { fn = fn, interval = interval, elapsed = 0, args = args }\n"
+    "  return id\n"
+    "end\n"
+    "local function del_tk(a, b)\n"
+    "  local id = (a == _G.time_ticker) and b or a\n"
+    "  if id then tickers[id] = nil end\n"
+    "end\n"
+    "_G.time_ticker = setmetatable({\n"
+    "  add_ticker = add_tk, AddTicker = add_tk, add = add_tk, register = add_tk, set_interval = add_tk,\n"
+    "  del_ticker = del_tk, DelTicker = del_tk, remove = del_tk, remove_ticker = del_tk, unregister = del_tk,\n"
+    "  clear = function() tickers = {} end\n"
+    "}, { __index = function() return add_tk end })\n"
+    "_G.__nyx_run_tickers = function()\n"
+    "  for _, tk in pairs(tickers) do\n"
+    "    tk.elapsed = tk.elapsed + 0.10\n"
+    "    if tk.elapsed >= tk.interval then\n"
+    "      tk.elapsed = 0\n"
+    "      local ok, err = pcall(tk.fn, table.unpack(tk.args))\n"
+    "      if not ok and _G.__nyx_log then _G.__nyx_log('ticker err: ' .. tostring(err)) end\n"
+    "    end\n"
+    "  end\n"
+    "end\n"
+    "\n"
+    "_G.CharacterBase = make_class('CharacterBase')\n"
+    "_G.GamePlayTools = setmetatable({\n"
+    "  GetLocalPlayerController = function() return GameplayData.GetPlayerController() end,\n"
+    "  GetPlayerController = function() return GameplayData.GetPlayerController() end,\n"
+    "  GetLocalCharacter = function() return GameplayData.GetLocalCharacter() end,\n"
+    "  GetPlayerCharacter = function() return GameplayData.GetPlayerCharacter() end,\n"
+    "  GetAllPlayerCharacters = function() return GameplayData.GetAllPlayerCharacters() end,\n"
+    "  IsValid = function(o) return slua.isValid(o) end\n"
+    "}, getmetatable(make_safe_module()))\n"
+    "_G.MatchModeIdsConfig = make_safe_module()\n"
+    "_G.InGameMarkTools = make_safe_module()\n";
+
+// ══════════════════════════════════════════════════════════════════
 // Custom Lua 5.4 Module Searcher (resolves require("A.B.ModName"))
 // ══════════════════════════════════════════════════════════════════
 static int nyx_module_loader(lua_State* L) {
-    // Arg 1 = modname, Arg 2 = resolved module table passed as loader_data
     lua_pushvalue(L, 2);
     return 1;
 }
@@ -331,7 +427,6 @@ static int nyx_module_loader(lua_State* L) {
 static int nyx_fallback_searcher(lua_State* L) {
     const char* modname = luaL_checkstring(L, 1);
 
-    // Extract short global name after last '.' or '/' (e.g. "GameplayData")
     const char* dot   = strrchr(modname, '.');
     const char* slash = strrchr(modname, '/');
     const char* shortname = modname;
@@ -341,13 +436,20 @@ static int nyx_fallback_searcher(lua_State* L) {
     lua_getglobal(L, shortname);
     if (lua_isnil(L, -1)) {
         lua_pop(L, 1);
-        NyxLog("[require] stub module: %s -> _G.%s", modname, shortname);
-        lua_newtable(L);
-        lua_pushvalue(L, -1);
-        lua_setglobal(L, shortname);
+        NyxLog("[require] auto-stub: %s -> _G.%s", modname, shortname);
+
+        lua_getglobal(L, "__nyx_make_safe_module");
+        if (lua_isfunction(L, -1) && lua_pcall(L, 0, 1, 0) == LUA_OK) {
+            lua_pushvalue(L, -1);
+            lua_setglobal(L, shortname);
+        } else {
+            lua_pop(L, 1);
+            lua_newtable(L);
+            lua_pushvalue(L, -1);
+            lua_setglobal(L, shortname);
+        }
     }
 
-    // Return (loader_fn, module_table)
     lua_pushcfunction(L, nyx_module_loader);
     lua_insert(L, -2);
     return 2;
@@ -360,14 +462,13 @@ static void register_module_searcher(lua_State* L) {
         return;
     }
 
-    // Append nyx_fallback_searcher to package.searchers
     lua_getfield(L, -1, "searchers");
     if (lua_istable(L, -1)) {
         lua_Integer nextIdx = (lua_Integer)lua_rawlen(L, -1) + 1;
         lua_pushcfunction(L, nyx_fallback_searcher);
         lua_rawseti(L, -2, nextIdx);
     }
-    lua_pop(L, 2); // pop searchers & package
+    lua_pop(L, 2);
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -419,6 +520,9 @@ static void register_pc_mt(lua_State* L) {
 void bindings_register(lua_State* L) {
     register_actor_mt(L);
     register_pc_mt(L);
+
+    lua_pushcfunction(L, l_nyx_log_lua);
+    lua_setglobal(L, "__nyx_log");
 
     lua_newtable(L);
     lua_pushcfunction(L, l_slua_isvalid);    lua_setfield(L, -2, "isValid");
@@ -475,6 +579,11 @@ void bindings_register(lua_State* L) {
 
     lua_pushinteger(L, 1); lua_setglobal(L, "EVENTTYPE_INGAME_NORMAL");
 
-    // Enable automatic resolution of GameLua.* require() calls
+    if (luaL_dostring(L, k_lua_shims) != LUA_OK) {
+        const char* err = lua_tostring(L, -1);
+        NyxLog("shims error: %s", err ? err : "?");
+        lua_pop(L, 1);
+    }
+
     register_module_searcher(L);
 }
