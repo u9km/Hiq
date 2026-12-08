@@ -1,51 +1,78 @@
-name: Build NyxAimbot (Linux)
+name: Build NyxAimbot (Ubuntu)
 
 on:
   push:
-    branches: [ main ]
+    branches: [main, master]
   workflow_dispatch:
+
+env:
+  THEOS: ${{ github.workspace }}/theos
 
 jobs:
   build:
+    name: Build on Ubuntu
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+    timeout-minutes: 30
 
-      - name: Install build deps
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            git curl xz-utils make clang lld \
-            libtinfo5 libncurses5 \
-            fakeroot dpkg-dev
+          sudo apt-get install -y make git curl clang libssl-dev libplist-dev libxml2-dev zip xz-utils xxd
 
-      - name: Setup Theos manually
+      - name: Install ldid
         run: |
-          git clone --recursive --depth 1 https://github.com/theos/theos.git $HOME/theos
-          mkdir -p $HOME/theos/sdks
-          curl -L https://github.com/theos/sdks/archive/refs/heads/master.tar.gz -o /tmp/sdks.tgz
-          tar xzf /tmp/sdks.tgz -C /tmp/
-          mv /tmp/sdks-master/* $HOME/theos/sdks/
-          ls $HOME/theos/sdks/
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-          echo "$HOME/theos/bin" >> $GITHUB_PATH
+          /home/linuxbrew/.linuxbrew/bin/brew install ldid-procursus
+          sudo ln -sf /home/linuxbrew/.linuxbrew/bin/ldid /usr/local/bin/ldid
+          command -v ldid
+
+      - name: Install Theos
+        run: |
+          rm -rf "$THEOS"
+          bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
+          ls "$THEOS/toolchain" "$THEOS/sdks"
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
 
       - name: Generate payload.h
         run: |
           mkdir -p src
           xxd -i script.lua > src/payload.h
-          head -2 src/payload.h
+          sed -i 's/lua_script_lua/script_lua/g' src/payload.h
+          head -3 src/payload.h
+          echo "== size =="
+          wc -c src/payload.h
 
-      - name: Build
+      - name: Build Tweak
         run: |
+          export PATH="$THEOS/toolchain/linux/iphone/bin:$THEOS/bin:$PATH"
           make clean || true
-          make package FINALPACKAGE=1
-          find .theos -name "*.dylib"
+          make FINALPACKAGE=1
 
-      - name: Upload
+      - name: Locate and Sign dylib
+        run: |
+          DYLIB=$(find .theos/obj -name "NyxAimbot.dylib" | head -1)
+          if [ -z "$DYLIB" ]; then
+            echo "No dylib found!"
+            find .theos -name "*.dylib"
+            exit 1
+          fi
+          echo "Found: $DYLIB"
+          if [ -f entitlements.plist ]; then
+            ldid -Sentitlements.plist "$DYLIB"
+          else
+            ldid -S "$DYLIB"
+          fi
+          mkdir -p out
+          cp "$DYLIB" out/NyxAimbot.dylib
+          file out/NyxAimbot.dylib
+          ls -la out/
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: NyxAimbot-dylib
-          path: |
-            .theos/obj/**/*.dylib
-            packages/*.deb
+          path: out/NyxAimbot.dylib
+          if-no-files-found: error
