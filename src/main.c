@@ -35,12 +35,12 @@ static void run_script(void);
 static void schedule_retry(void);
 
 // ══════════════════════════════════════════════════════════════════
-// Watchdog hook: breaks out of top-level infinite loops in script.lua
+// Watchdog hook: halts top-level infinite loops in script.lua safely
 // ══════════════════════════════════════════════════════════════════
 static void lua_watchdog_hook(lua_State* L, lua_Debug* ar) {
     (void)ar;
     g_lua_insn_count += 10000ULL;
-    if (g_lua_insn_count > 80000000ULL) {
+    if (g_lua_insn_count > 120000000ULL) {
         lua_Debug info;
         int line = -1;
         if (lua_getstack(L, 1, &info) && lua_getinfo(L, "l", &info)) {
@@ -83,7 +83,7 @@ static void run_script(void) {
     }
     NyxLog("SDK ready");
 
-    // 2. Create Lua VM
+    // 2. Create Lua 5.4 VM
     lua_State* L = luaL_newstate();
     if (!L) {
         NyxLog("luaL_newstate FAILED");
@@ -92,20 +92,20 @@ static void run_script(void) {
     luaL_openlibs(L);
     NyxLog("lua_State = %p", (void*)L);
 
-    // 3. Register C APIs
+    // 3. Register C APIs & GameLua shims
     types_register(L);
     widgets_register(L);
     bindings_register(L);
     NyxLog("Lua APIs registered");
 
-    // 4. Create ESP overlay & floating Menu button BEFORE running script
+    // 4. Create ESP overlay & floating Menu button BEFORE executing script
     run_on_main_sync(^{
         widgets_create_uiwindow();
     });
     menu_create(NULL);
     NyxLog("overlay & menu button created");
 
-    // 5. Execute payload with infinite-loop protection
+    // 5. Execute payload using exact length (xxd -i is NOT null-terminated)
     if (script_lua_len == 0) {
         NyxLog("SCRIPT ERROR: empty payload");
         return;
@@ -122,13 +122,13 @@ static void run_script(void) {
 
     if (rc != LUA_OK) {
         const char* err = lua_tostring(L, -1);
-        NyxLog("SCRIPT NOTICE: %s", err ? err : "(nil)");
+        NyxLog("SCRIPT ERROR: %s", err ? err : "(nil)");
         lua_pop(L, 1);
     } else {
         NyxLog("script loaded OK");
     }
 
-    // 6. Bind live Lua state to menu & start ESP ticker
+    // 6. Bind live Lua state to menu & start ESP/ticker loop
     g_L = L;
     atomic_store(&g_booted, true);
     menu_on_lua_state_ready(L);
@@ -148,7 +148,7 @@ static void schedule_retry(void) {
 }
 
 // ══════════════════════════════════════════════════════════════════
-// Constructor
+// Constructor (Minimal — zero UIKit/Foundation calls during dyld load)
 // ══════════════════════════════════════════════════════════════════
 __attribute__((constructor))
 static void nyx_init(void) {
@@ -160,6 +160,7 @@ static void nyx_init(void) {
             if (atomic_load(&g_unloading)) return;
 
             NyxLogInit();
+            // Optional: NyxLogSetWebhook("https://webhook.site/YOUR-UUID-HERE");
 
             NyxLog("══════════════════════════════════════");
             NyxLog("  NyxAimbot Mode A — dylib loaded");
