@@ -301,13 +301,14 @@ static void refresh_globals(void) {
     g_world = new_world;
 }
 
-static bool get_decrypted_actors(RawTArray& out_arr) {
+template <typename WorldT>
+static bool get_decrypted_actors_impl(WorldT* world, RawTArray& out_arr) {
 #if USE_ACTOR_ARRAY_DECRYPT
-    if constexpr (has_persistent_level<SDK::UWorld>::value) {
-        if (!g_world || !is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(g_world))) return false;
+    if constexpr (has_persistent_level<WorldT>::value) {
+        if (!world || !is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(world))) return false;
 
         uintptr_t level_addr = 0;
-        if (!safe_read(reinterpret_cast<uintptr_t>(&g_world->PersistentLevel), level_addr) ||
+        if (!safe_read(reinterpret_cast<uintptr_t>(&world->PersistentLevel), level_addr) ||
             !is_valid_uobject_ptr(level_addr)) {
             return false;
         }
@@ -328,16 +329,24 @@ static bool get_decrypted_actors(RawTArray& out_arr) {
             return true;
         }
     }
+#else
+    (void)world;
+    (void)out_arr;
 #endif
     return false;
 }
 
-static SDK::APlayerController* get_local_pc_from_world(void) {
-    if constexpr (has_owning_gi<SDK::UWorld>::value) {
-        if (!g_world || !is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(g_world))) return nullptr;
+static bool get_decrypted_actors(RawTArray& out_arr) {
+    return get_decrypted_actors_impl(g_world, out_arr);
+}
+
+template <typename WorldT>
+static SDK::APlayerController* get_local_pc_from_world_impl(WorldT* world) {
+    if constexpr (has_owning_gi<WorldT>::value) {
+        if (!world || !is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(world))) return nullptr;
 
         uintptr_t gi_addr = 0;
-        if (!safe_read(reinterpret_cast<uintptr_t>(&g_world->OwningGameInstance), gi_addr) ||
+        if (!safe_read(reinterpret_cast<uintptr_t>(&world->OwningGameInstance), gi_addr) ||
             !is_valid_uobject_ptr(gi_addr)) {
             return nullptr;
         }
@@ -364,35 +373,64 @@ static SDK::APlayerController* get_local_pc_from_world(void) {
     return nullptr;
 }
 
-static bool get_camera_pov(SDK::APlayerController* pc, SDK::FVector& outLoc, SDK::FRotator& outRot, float& outFov) {
-    outFov = 80.0f;
-    if constexpr (has_cam_mgr<SDK::APlayerController>::value) {
+static SDK::APlayerController* get_local_pc_from_world(void) {
+    return get_local_pc_from_world_impl(g_world);
+}
+
+template <typename CamMgrT>
+static bool read_cam_mgr_pov(CamMgrT* mgr, SDK::FVector& outLoc, SDK::FRotator& outRot, float& outFov) {
+    if constexpr (has_cam_cache_priv<CamMgrT>::value) {
+        SDK::FMinimalViewInfo pov{};
+        if (safe_read(reinterpret_cast<uintptr_t>(&mgr->CameraCachePrivate.POV), pov) &&
+            std::isfinite(pov.Location.X) && std::isfinite(pov.FOV) && pov.FOV > 10.0f && pov.FOV < 170.0f) {
+            outLoc = pov.Location;
+            outRot = pov.Rotation;
+            outFov = pov.FOV;
+            return true;
+        }
+    }
+    if constexpr (has_cam_cache<CamMgrT>::value) {
+        SDK::FMinimalViewInfo pov{};
+        if (safe_read(reinterpret_cast<uintptr_t>(&mgr->CameraCache.POV), pov) &&
+            std::isfinite(pov.Location.X) && std::isfinite(pov.FOV) && pov.FOV > 10.0f && pov.FOV < 170.0f) {
+            outLoc = pov.Location;
+            outRot = pov.Rotation;
+            outFov = pov.FOV;
+            return true;
+        }
+    }
+    (void)mgr;
+    (void)outLoc;
+    (void)outRot;
+    (void)outFov;
+    return false;
+}
+
+template <typename PCT>
+static bool try_read_pc_camera(PCT* pc, SDK::FVector& outLoc, SDK::FRotator& outRot, float& outFov) {
+    if constexpr (has_cam_mgr<PCT>::value) {
         if (pc && is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pc))) {
             uintptr_t mgr_addr = 0;
             if (safe_read(reinterpret_cast<uintptr_t>(&pc->PlayerCameraManager), mgr_addr) &&
                 is_valid_uobject_ptr(mgr_addr)) {
                 auto* mgr = reinterpret_cast<SDK::APlayerCameraManager*>(strip_ptr(mgr_addr));
-                if constexpr (has_cam_cache_priv<SDK::APlayerCameraManager>::value) {
-                    SDK::FMinimalViewInfo pov{};
-                    if (safe_read(reinterpret_cast<uintptr_t>(&mgr->CameraCachePrivate.POV), pov) &&
-                        std::isfinite(pov.Location.X) && std::isfinite(pov.FOV) && pov.FOV > 10.0f && pov.FOV < 170.0f) {
-                        outLoc = pov.Location;
-                        outRot = pov.Rotation;
-                        outFov = pov.FOV;
-                        return true;
-                    }
-                } else if constexpr (has_cam_cache<SDK::APlayerCameraManager>::value) {
-                    SDK::FMinimalViewInfo pov{};
-                    if (safe_read(reinterpret_cast<uintptr_t>(&mgr->CameraCache.POV), pov) &&
-                        std::isfinite(pov.Location.X) && std::isfinite(pov.FOV) && pov.FOV > 10.0f && pov.FOV < 170.0f) {
-                        outLoc = pov.Location;
-                        outRot = pov.Rotation;
-                        outFov = pov.FOV;
-                        return true;
-                    }
+                if (read_cam_mgr_pov(mgr, outLoc, outRot, outFov)) {
+                    return true;
                 }
             }
         }
+    }
+    (void)pc;
+    (void)outLoc;
+    (void)outRot;
+    (void)outFov;
+    return false;
+}
+
+static bool get_camera_pov(SDK::APlayerController* pc, SDK::FVector& outLoc, SDK::FRotator& outRot, float& outFov) {
+    outFov = 80.0f;
+    if (try_read_pc_camera(pc, outLoc, outRot, outFov)) {
+        return true;
     }
 
     if (!pc || !is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pc))) return false;
