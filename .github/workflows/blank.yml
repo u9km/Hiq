@@ -1,13 +1,9 @@
-name: Build NYXRuntime (Headless arm64)
+name: Build NYXRuntime
 
 on:
   push:
     branches: [ main, master ]
-  pull_request:
   workflow_dispatch:
-
-permissions:
-  contents: read
 
 env:
   THEOS: ${{ runner.temp }}/theos
@@ -15,218 +11,59 @@ env:
 
 jobs:
   build:
-    name: Compile arm64 Dylib & Deb
     runs-on: macos-latest
-
     steps:
-      - name: Checkout Repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Verify Headless Required Files
-        shell: bash
+      - name: Verify Files
         run: |
-          set -e
-          echo "=== Verifying Required Files ==="
-          REQUIRED_FILES=(
-            "src/main.mm"
-            "src/sdk_impl.c"
-            "src/SDK_NYX.hpp"
-            "sdk.zip"
-          )
+          test -f src/main.mm || (echo "Missing src/main.mm" && exit 1)
+          test -f src/sdk_impl.c || (echo "Missing src/sdk_impl.c" && exit 1)
+          test -f src/SDK_NYX.hpp || (echo "Missing src/SDK_NYX.hpp" && exit 1)
+          test -f sdk.zip || (echo "Missing sdk.zip" && exit 1)
+          ls -lh src/main.mm src/sdk_impl.c src/SDK_NYX.hpp sdk.zip
 
-          for f in "${REQUIRED_FILES[@]}"; do
-            if [[ ! -f "$f" ]]; then
-              echo "::error file=$f::Missing required file: $f"
-              exit 1
-            fi
-            SIZE=$(wc -c < "$f" | tr -d ' ')
-            echo "  ✓ $f ($SIZE bytes)"
-          done
-
-          if [[ -f "script.lua" ]]; then
-            SIZE=$(wc -c < "script.lua" | tr -d ' ')
-            echo "  ✓ script.lua ($SIZE bytes) [Will auto-sync into main.mm]"
-          fi
-
-      - name: Cache Theos Toolchain
-        id: cache-theos
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/theos
-          key: theos-arm64-v2-${{ runner.os }}
-
-      - name: Setup Theos, ldid & Substrate Stubs
-        shell: bash
+      - name: Install Theos and ldid
         run: |
-          set -e
-          if ! command -v ldid >/dev/null 2>&1; then
-            brew install ldid
-          fi
-
-          if [[ ! -d "$THEOS/makefiles" ]]; then
-            rm -rf "$THEOS"
-            git clone --depth=1 --recursive https://github.com/theos/theos.git "$THEOS"
-          fi
-
+          brew install ldid || true
+          git clone --depth=1 --recursive https://github.com/theos/theos.git "$THEOS"
           mkdir -p "$THEOS/sdks" "$THEOS/include" "$THEOS/lib"
+          printf '#pragma once\n#ifdef __cplusplus\nextern "C" {\n#endif\nvoid MSHookFunction(void *symbol, void *replace, void **result);\n#ifdef __cplusplus\n}\n#endif\n' > "$THEOS/include/substrate.h"
+          printf -- '--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios, arm64e-ios ]\ninstall-name: /Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate\nexports:\n  - targets: [ arm64-ios, arm64e-ios ]\n    symbols: [ _MSHookFunction ]\n...\n' > "$THEOS/lib/libsubstrate.tbd"
 
-          # Ensure substrate.h is always available
-          if [[ ! -f "$THEOS/include/substrate.h" ]]; then
-            cat << 'EOF' > "$THEOS/include/substrate.h"
-          #pragma once
-          #include <stdint.h>
-          #ifdef __cplusplus
-          extern "C" {
-          #endif
-          typedef const void *MSImageRef;
-          MSImageRef MSGetImageByName(const char *file);
-          void *MSFindSymbol(MSImageRef image, const char *name);
-          void MSHookFunction(void *symbol, void *replace, void **result);
-          #ifdef __cplusplus
-          }
-          #endif
-          EOF
-          fi
-
-          # Ensure arm64/arm64e libsubstrate.tbd exists for clang linking
-          if [[ ! -f "$THEOS/lib/libsubstrate.tbd" ]]; then
-            cat << 'EOF' > "$THEOS/lib/libsubstrate.tbd"
-          --- !tapi-tbd
-          tbd-version: 4
-          targets: [ arm64-ios, arm64e-ios ]
-          install-name: /Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate
-          current-version: 0.9.7111
-          compatibility-version: 0
-          exports:
-            - targets: [ arm64-ios, arm64e-ios ]
-              symbols: [ _MSHookFunction, _MSFindSymbol, _MSGetImageByName ]
-          ...
-          EOF
-          fi
-
-      - name: Extract iOS SDK from sdk.zip
-        shell: bash
+      - name: Extract SDK
         run: |
-          set -e
-          TMP_SDK="${{ runner.temp }}/sdk_extract"
-          rm -rf "$TMP_SDK"
-          mkdir -p "$TMP_SDK"
-          unzip -q sdk.zip -d "$TMP_SDK"
+          mkdir -p /tmp/sdk_extract
+          unzip -q sdk.zip -d /tmp/sdk_extract
+          SDK_PATH=$(find /tmp/sdk_extract -maxdepth 4 -type d -name "iPhoneOS*.sdk" | head -n 1)
+          test -n "$SDK_PATH" || (echo "No iPhoneOS.sdk in sdk.zip" && exit 1)
+          cp -R "$SDK_PATH" "$THEOS/sdks/"
 
-          SDK_PATH=$(find "$TMP_SDK" -maxdepth 4 -type d -name "iPhoneOS*.sdk" | head -n 1)
-          if [[ -z "$SDK_PATH" ]]; then
-            echo "::error::No iPhoneOS*.sdk directory found inside sdk.zip"
-            exit 1
-          fi
-
-          SDK_NAME=$(basename "$SDK_PATH")
-          rm -rf "$THEOS/sdks/$SDK_NAME"
-          mv "$SDK_PATH" "$THEOS/sdks/$SDK_NAME"
-          echo "  ✓ Installed SDK: $SDK_NAME"
-
-      - name: Sync script.lua & Ensure Headless Makefile
-        shell: bash
+      - name: Sync Lua and Makefile
         run: |
-          set -e
-          # Auto-sync root script.lua into embedded Lua block inside src/main.mm
-          if [[ -f "script.lua" ]]; then
-            python3 - << 'PY'
-          from pathlib import Path
+          python3 -c 'import pathlib; p=pathlib.Path("src/main.mm"); s=pathlib.Path("script.lua"); t=p.read_text(); a="R\"NYX_LUA(\n"; b="\n)NYX_LUA\";"; i=t.find(a); j=t.find(b,i); s.exists() and i!=-1 and j!=-1 and p.write_text(t[:i+len(a)]+s.read_text(errors="ignore")+t[j:])'
+          printf 'TARGET := iphone:clang:latest:14.0\nARCHS := arm64\ninclude $(THEOS)/makefiles/common.mk\nTWEAK_NAME := NYXRuntime\nNYXRuntime_FILES := src/main.mm src/sdk_impl.c\nNYXRuntime_CFLAGS := -fobjc-arc -std=c++17 -x objective-c++ -O2 -fvisibility=hidden -Wno-unused-function -Wno-deprecated-declarations\nNYXRuntime_CCFLAGS := -std=c++17 -O2 -fvisibility=hidden\nNYXRuntime_FRAMEWORKS := Foundation\nNYXRuntime_LDFLAGS := -Wl,-dead_strip\ninclude $(THEOS_MAKE_PATH)/tweak.mk\n' > Makefile
+          printf 'Package: com.nyx.runtime\nName: NYXRuntime\nVersion: 1.0.0\nArchitecture: iphoneos-arm64\nDescription: Headless Lua Runtime\nMaintainer: NYX\nAuthor: NYX\nSection: Tweaks\n' > control
 
-          lua_code = Path("script.lua").read_text(encoding="utf-8", errors="ignore")
-          main_path = Path("src/main.mm")
-          main_src = main_path.read_text(encoding="utf-8")
-
-          start_tag = 'R"NYX_LUA(\n'
-          end_tag = '\n)NYX_LUA";'
-          s_idx = main_src.find(start_tag)
-          e_idx = main_src.find(end_tag, s_idx + len(start_tag)) if s_idx != -1 else -1
-
-          if s_idx != -1 and e_idx != -1:
-              updated = main_src[:s_idx + len(start_tag)] + lua_code + main_src[e_idx:]
-              main_path.write_text(updated, encoding="utf-8")
-              print("  ✓ Embedded script.lua synced into src/main.mm")
-          else:
-              print("  ! Marker not found in src/main.mm; using existing embedded script")
-          PY
-          fi
-
-          # Generate clean Headless Makefile if missing
-          if [[ ! -f "Makefile" ]]; then
-            cat << 'EOF' > Makefile
-          TARGET := iphone:clang:latest:14.0
-          ARCHS := arm64
-
-          include $(THEOS)/makefiles/common.mk
-
-          TWEAK_NAME := NYXRuntime
-
-          $(TWEAK_NAME)_FILES := src/main.mm src/sdk_impl.c
-          $(TWEAK_NAME)_CFLAGS := -fobjc-arc -std=c++17 -x objective-c++ -O2 -fvisibility=hidden -Wno-unused-function -Wno-deprecated-declarations
-          $(TWEAK_NAME)_CCFLAGS := -std=c++17 -O2 -fvisibility=hidden
-          $(TWEAK_NAME)_FRAMEWORKS := Foundation
-          $(TWEAK_NAME)_LDFLAGS := -Wl,-dead_strip
-
-          include $(THEOS_MAKE_PATH)/tweak.mk
-          EOF
-            echo "  ✓ Generated Headless Makefile"
-          fi
-
-          # Ensure control file exists for dpkg-deb packaging
-          if [[ ! -f "control" ]]; then
-            cat << 'EOF' > control
-          Package: com.nyx.runtime
-          Name: NYXRuntime
-          Version: 1.0.0
-          Architecture: iphoneos-arm64
-          Description: Headless Lua Runtime & SDK
-          Maintainer: NYX
-          Author: NYX
-          Section: Tweaks
-          EOF
-          fi
-
-      - name: Build Tweak (.dylib & .deb)
-        shell: bash
+      - name: Build
         run: |
-          set -e
           make clean || true
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless -j"$(sysctl -n hw.ncpu)" || \
-          make package FINALPACKAGE=1 -j"$(sysctl -n hw.ncpu)"
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless -j4 || make package FINALPACKAGE=1 -j4
 
-      - name: Package & Sign Standalone Dylib
-        shell: bash
+      - name: Sign Dylib
         run: |
-          set -e
           mkdir -p dist
-          DYLIB_PATH=$(find .theos/obj -type f -name "${TWEAK_NAME}.dylib" | head -n 1)
-
-          if [[ -z "$DYLIB_PATH" ]]; then
-            echo "::error::Compiled ${TWEAK_NAME}.dylib not found!"
-            exit 1
-          fi
-
-          cp "$DYLIB_PATH" "dist/${TWEAK_NAME}.dylib"
-          strip -x "dist/${TWEAK_NAME}.dylib" || true
-          ldid -S "dist/${TWEAK_NAME}.dylib"
-
-          if [[ -d "packages" ]]; then
-            cp packages/*.deb dist/ 2>/dev/null || true
-          fi
-
-          {
-            echo "### Build Summary (${TWEAK_NAME})"
-            echo "- **Architecture:** \`$(lipo -archs dist/${TWEAK_NAME}.dylib)\`"
-            echo "- **Dylib Size:** \`$(wc -c < dist/${TWEAK_NAME}.dylib | tr -d ' ') bytes\`"
-            echo "- **Mode:** Headless (No Menu / Native Lua UI)"
-          } >> "$GITHUB_STEP_SUMMARY"
-
+          DYLIB=$(find .theos/obj -type f -name "NYXRuntime.dylib" | head -n 1)
+          test -n "$DYLIB" || (echo "Dylib not built" && exit 1)
+          cp "$DYLIB" dist/NYXRuntime.dylib
+          strip -x dist/NYXRuntime.dylib || true
+          ldid -S dist/NYXRuntime.dylib
+          cp packages/*.deb dist/ 2>/dev/null || true
           ls -lh dist/
 
-      - name: Upload Build Artifacts
+      - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: NYXRuntime-arm64-${{ github.run_number }}
+          name: NYXRuntime-arm64
           path: dist/*
-          if-no-files-found: error
-          retention-days: 14
