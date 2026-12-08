@@ -1,7 +1,7 @@
 # ==================================================================
 # Mode A — NyxAimbot for PUBG Mobile
-# Target: arm64 iOS (works on both arm64 and arm64e devices)
-# Signing: ldid ad-hoc (Sideloadly/Esign will re-sign IPA with dev cert)
+# Target: arm64 iOS (works on arm64 and arm64e devices)
+# Build: zig cc + ld64.lld (Linux, no Xcode)
 # ==================================================================
 
 SHELL       := /bin/bash
@@ -62,7 +62,7 @@ CFLAGS_SDK := $(COMMON_CFLAGS) -x objective-c++ -std=c++17 \
               -include cstdint -c
 
 # ══════════════════════════════════════════════════════════════════
-# Linker flags — arm64 Mach-O dylib
+# Linker flags
 # ══════════════════════════════════════════════════════════════════
 LDFLAGS := -dylib \
            -arch $(ARCH) \
@@ -93,36 +93,53 @@ info:
 
 # ══════════════════════════════════════════════════════════════════
 # Sign with ldid — ad-hoc
-# ──────────────────────────────────────────────────────────────────
-# Sideloadly/Esign will re-sign the whole IPA with your dev cert
-# after you inject the dylib. This ad-hoc signature only satisfies
-# the local linker; it isn't the final signature.
 # ══════════════════════════════════════════════════════════════════
 sign: $(OUT)
 	@echo "[sign] ldid ad-hoc $(notdir $(OUT))"
 	@if [ -f "$(ENTS)" ]; then \
-	    ldid -S"$(ENTS)" $(OUT) && echo "  with entitlements: $(ENTS)"; \
+	    ldid -S"$(ENTS)" $(OUT) && echo "  with entitlements"; \
 	else \
-	    ldid -S $(OUT) && echo "  ad-hoc (no entitlements file)"; \
+	    ldid -S $(OUT) && echo "  ad-hoc"; \
 	fi
 	@echo "[verify] file:       $$(file $(OUT) | sed 's/.*: //')"
-	@echo "[verify] arch:       $$(lipo -archs $(OUT) 2>/dev/null || echo 'n/a')"
-	@echo "[verify] code-sign:  $$(ldid -h $(OUT) 2>&1 | head -1 || echo 'n/a')"
+	@echo "[verify] arch:       $$(lipo -archs $(OUT) 2>/dev/null || echo n/a)"
+	@echo "[verify] signature:  $$(ldid -h $(OUT) 2>&1 | head -1 || echo n/a)"
 
 # ══════════════════════════════════════════════════════════════════
+# check-sdk — extract sdk.zip (any case), flatten properly
+# ══════════════════════════════════════════════════════════════════
 check-sdk:
-	@test -d "$(SDK_DIR)" || { \
-	    echo "[setup] vendor/sdk missing — extracting sdk.zip"; \
-	    test -f "$(HERE)/sdk.zip" || { echo "ERROR: sdk.zip missing"; exit 1; }; \
+	@SDK_ZIP=""; \
+	for cand in sdk.zip SDK.zip Sdk.zip SDK.ZIP; do \
+	    if [ -f "$(HERE)/$$cand" ]; then SDK_ZIP="$(HERE)/$$cand"; break; fi; \
+	done; \
+	if [ -z "$$SDK_ZIP" ]; then \
+	    echo "ERROR: no sdk zip found"; \
+	    echo "  expected one of: sdk.zip, SDK.zip, Sdk.zip, SDK.ZIP"; \
+	    ls -la $(HERE) | head -20; \
+	    exit 1; \
+	fi; \
+	echo "[check] SDK zip: $$SDK_ZIP ($$(ls -lh $$SDK_ZIP | awk '{print $$5}'))"; \
+	if [ ! -f "$(SDK_DIR)/LUCFER-XO_Basic.hpp" ]; then \
+	    echo "[setup] extracting to $(SDK_DIR)"; \
+	    rm -rf "$(SDK_DIR)"; \
 	    mkdir -p "$(SDK_DIR)"; \
-	    unzip -qo "$(HERE)/sdk.zip" -d "$(SDK_DIR)"; \
+	    unzip -qo "$$SDK_ZIP" -d "$(SDK_DIR)"; \
 	    if [ -d "$(SDK_DIR)/SDK" ]; then \
-	        mv "$(SDK_DIR)/SDK"/* "$(SDK_DIR)/"; \
-	        rmdir "$(SDK_DIR)/SDK"; \
+	        echo "  flattening SDK/ prefix"; \
+	        cp -a "$(SDK_DIR)/SDK/." "$(SDK_DIR)/"; \
+	        rm -rf "$(SDK_DIR)/SDK"; \
 	    fi; \
+	fi; \
+	if [ ! -f "$(SDK_DIR)/LUCFER-XO_Basic.hpp" ]; then \
+	    echo "ERROR: LUCFER-XO_Basic.hpp missing after extract"; \
+	    echo "  contents:"; ls -la $(SDK_DIR) | head -30; \
+	    exit 1; \
+	fi
+	@test -f "$(SDK_DIR)/LUCFER-XO_ShadowTrackerExtra_classes.hpp" || { \
+	    echo "ERROR: ShadowTrackerExtra_classes.hpp missing"; exit 1; \
 	}
-	@test -f "$(SDK_DIR)/LUCFER-XO_Basic.hpp" || { echo "ERROR: SDK incomplete"; exit 1; }
-	@echo "[check] SDK: $(SDK_DIR) ($$(ls $(SDK_DIR)/*.hpp 2>/dev/null | wc -l) files)"
+	@echo "[check] SDK ready: $$(ls $(SDK_DIR)/*.hpp 2>/dev/null | wc -l) hpp files"
 
 # ══════════════════════════════════════════════════════════════════
 setup: setup-zig setup-sdk setup-lld setup-lua
@@ -169,7 +186,7 @@ setup-lld:
 	    done; \
 	fi; \
 	if [ -z "$$FOUND" ]; then \
-	    echo "[setup] downloading lld"; \
+	    echo "[setup] extracting lld from apt"; \
 	    rm -rf /tmp/lld-ext /tmp/lld-*.deb /tmp/libllvm*.deb; mkdir -p /tmp/lld-ext; \
 	    for v in 19 18 17 16; do \
 	        (cd /tmp && apt-get download lld-$$v libllvm$$v >/dev/null 2>&1) && break; \
@@ -232,7 +249,7 @@ $(WORK)/lua_%.o: $(LUA)/src/%.c | setup-zig setup-sdk setup-lua $(WORK)
 $(SDK_OBJ): $(SRC)/sdk_impl.c check-sdk | setup-zig setup-sdk $(WORK)
 	@printf "[cc] sdk_impl.c       "
 	@$(ZIG) cc $(CFLAGS_SDK) $< -o $@ 2>$(WORK)/sdk_impl.err \
-	    || { printf "FAILED\n"; head -50 $(WORK)/sdk_impl.err; exit 1; }
+	    || { printf "FAILED\n"; head -60 $(WORK)/sdk_impl.err; exit 1; }
 	@printf "ok\n"
 
 $(WORK)/%.o: $(SRC)/%.c $(SRC)/payload.h | setup-zig setup-sdk setup-lua $(WORK)
