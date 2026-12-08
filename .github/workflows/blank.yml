@@ -74,11 +74,24 @@ jobs:
           ls "$THEOS/sdks" || true
           echo "$THEOS/bin" >> "$GITHUB_PATH"
 
+      - name: Find lua script
+        id: findlua
+        run: |
+          SRC=$(find . -maxdepth 3 -name "*.lua" -not -path "./.git/*" | head -1)
+          if [ -z "$SRC" ]; then
+            echo "::error::No .lua file found in repo!"
+            find . -type f -not -path "./.git/*" | head -20
+            exit 1
+          fi
+          echo "Found: $SRC"
+          echo "src=$SRC" >> "$GITHUB_OUTPUT"
+
       - name: Generate payload.h
         run: |
           mkdir -p src
-          xxd -i script.lua > src/payload.h
-          sed -i 's/lua_script_lua/script_lua/g' src/payload.h
+          xxd -i "${{ steps.findlua.outputs.src }}" > src/payload.h
+          sed -i -E 's/unsigned char [a-zA-Z0-9_]+\[\]/unsigned char script_lua[]/g' src/payload.h
+          sed -i -E 's/unsigned int [a-zA-Z0-9_]+_len/unsigned int script_lua_len/g' src/payload.h
           head -3 src/payload.h
           echo "== size =="
           wc -c src/payload.h
@@ -91,13 +104,14 @@ jobs:
 
       - name: Locate and Sign dylib
         run: |
-          DYLIB=$(find .theos/obj -name "NyxAimbot.dylib" | head -1)
+          DYLIB=$(find .theos/obj -type f -name "NyxAimbot.dylib" -not -path "*.dSYM/*" | head -1)
           if [ -z "$DYLIB" ]; then
-            echo "No dylib found!"
-            find .theos -name "*.dylib" 2>/dev/null
+            echo "No real dylib found!"
+            find .theos/obj -type f -name "*.dylib" -not -path "*.dSYM/*"
             exit 1
           fi
           echo "Found: $DYLIB"
+          file "$DYLIB"
           if [ -f entitlements.plist ]; then
             ldid -Sentitlements.plist "$DYLIB"
           else
