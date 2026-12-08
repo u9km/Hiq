@@ -1,9 +1,11 @@
-// sdk_impl.c — implements SDK stubs, binds to game memory
+// sdk_impl.c — implements SDK core methods and binds to game memory
 // Compiles as C++ (via Makefile rule)
-#include "SDK_NYX.hpp"
+#include <cstring>
+#include <cstdlib>
+#include <string>
+#include <vector>
 #include <mach-o/dyld.h>
-#include <string.h>
-#include <stdlib.h>
+#include "SDK_NYX.hpp"
 
 // ══════════════════════════════════════════════════════════════════
 // Game offsets
@@ -12,12 +14,11 @@
 #define OFF_GName_Data       0x0ACADED0
 #define OFF_GWorld_Data      0x0B103D80
 
-#define PROCESS_EVENT_VTABLE 66
-
 // ══════════════════════════════════════════════════════════════════
 // Image base & helpers
 // ══════════════════════════════════════════════════════════════════
-static uintptr_t g_base = 0;
+static uintptr_t   g_base  = 0;
+static SDK::UWorld* g_world = nullptr;
 
 static uintptr_t ue_base(void) {
     if (!g_base) {
@@ -26,74 +27,84 @@ static uintptr_t ue_base(void) {
     return g_base;
 }
 
-static bool is_default_object(SDK::UObject* obj) {
+static void refresh_globals(void) {
+    uintptr_t base = ue_base();
+    if (!base) return;
+    SDK::UObject::GUObjectArray = (SDK::FUObjectArray*)(base + OFF_GUObjectArray);
+    SDK::FName::GNames          = *(SDK::TNameEntryArray**)(base + OFF_GName_Data);
+    g_world                     = *(SDK::UWorld**)(base + OFF_GWorld_Data);
+}
+
+static bool is_default_object(const SDK::UObject* obj) {
     if (!obj) return true;
     std::string name = obj->GetName();
     return name.rfind("Default__", 0) == 0;
 }
 
-static void refresh_gworld(void) {
-    uintptr_t base = ue_base();
-    if (!base) return;
-    SDK::UWorld::GWorld = *(SDK::UWorld**)(base + OFF_GWorld_Data);
-}
-
 // ══════════════════════════════════════════════════════════════════
-// SDK static member bindings
+// SDK static member definitions & core methods
 // ══════════════════════════════════════════════════════════════════
 namespace SDK {
 
-    TUObjectArray* UObject::GObjects = nullptr;
-    FNamePool*     UObject::GNames   = nullptr;
-    UWorld*        UWorld::GWorld    = nullptr;
+    FUObjectArray*   UObject::GUObjectArray = nullptr;
+    TNameEntryArray* FName::GNames          = nullptr;
 
-    // ───────────────────────────────────────────────────────────
-    // ProcessEvent — call any UFUNCTION on any UObject
-    // ───────────────────────────────────────────────────────────
-    void UObject::ProcessEvent(class UFunction* func, void* params) {
-        if (!func) return;
-        void** vt = *(void***)this;
-        if (!vt) return;
-        typedef void (*PE_t)(void*, void*, void*);
-        PE_t pe = (PE_t)vt[PROCESS_EVENT_VTABLE];
-        if (pe) pe(this, func, params);
+    std::string UObject::GetName() const {
+        if (!FName::GNames) return "";
+        int32_t idx = NamePrivate.ComparisonIndex;
+        if (idx < 0 || static_cast<size_t>(idx) >= FName::GNames->Num()) return "";
+        const FNameEntry* entry = (*FName::GNames)[idx];
+        if (!entry) return "";
+
+        std::string name(entry->GetAnsiName());
+        if (NamePrivate.Number > 0) {
+            name += '_' + std::to_string(NamePrivate.Number);
+        }
+        auto pos = name.rfind('/');
+        if (pos != std::string::npos) {
+            name = name.substr(pos + 1);
+        }
+        return name;
     }
 
-    // ───────────────────────────────────────────────────────────
-    // FindClass — search GObjects for a Class with matching name
-    // ───────────────────────────────────────────────────────────
-    UClass* UObject::FindClass(const char* className) {
-        if (!GObjects || !className) return nullptr;
+    std::string UObject::GetFullName() const {
+        std::string name;
+        if (ClassPrivate != nullptr) {
+            std::string temp;
+            for (auto p = OuterPrivate; p; p = p->OuterPrivate) {
+                temp = p->GetName() + "." + temp;
+            }
+            name = ClassPrivate->GetName();
+            name += " ";
+            name += temp;
+            name += GetName();
+        }
+        return name;
+    }
 
-        const char* dot = strrchr(className, '.');
-        const char* shortName = dot ? dot + 1 : className;
-
-        int32_t total = GObjects->NumElements();
-        for (int32_t i = 0; i < total; i++) {
-            UObject* obj = (*GObjects)[i];
-            if (!obj || !obj->Class) continue;
-
-            if (obj->Class->GetName() != "Class") continue;
-            if (obj->GetName() == shortName) {
-                return (UClass*)obj;
+    bool UObject::IsA(UClass* cmp) const {
+        if (!cmp) return false;
+        for (auto super = ClassPrivate; super; super = static_cast<UClass*>(super->SuperStruct)) {
+            if (super == cmp) {
+                return true;
             }
         }
-        return nullptr;
+        return false;
     }
 
-    // ───────────────────────────────────────────────────────────
-    // FindObject — search GObjects by short name
-    // ───────────────────────────────────────────────────────────
-    UObject* UObject::FindObject(const char* fullName) {
-        if (!GObjects || !fullName) return nullptr;
-        const char* dot = strrchr(fullName, '.');
-        const char* shortName = dot ? dot + 1 : fullName;
+    bool FWeakObjectPtr::IsValid() const {
+        if (ObjectSerialNumber == 0 || ObjectIndex < 0) return false;
+        if (!UObject::GUObjectArray) return false;
+        auto item = UObject::GetGlobalObjects().GetItemByIndex(ObjectIndex);
+        if (!item) return false;
+        if (!SerialNumbersMatch(item)) return false;
+        return !(item->IsUnreachable() || item->IsPendingKill());
+    }
 
-        int32_t total = GObjects->NumElements();
-        for (int32_t i = 0; i < total; i++) {
-            UObject* obj = (*GObjects)[i];
-            if (!obj) continue;
-            if (obj->GetName() == shortName) return obj;
+    UObject* FWeakObjectPtr::Get() const {
+        if (IsValid()) {
+            auto item = UObject::GetGlobalObjects().GetItemByIndex(ObjectIndex);
+            if (item) return item->Object;
         }
         return nullptr;
     }
@@ -105,17 +116,13 @@ namespace SDK {
 extern "C" {
 
     void sdk_init(void) {
-        uintptr_t base = ue_base();
-        if (!base) return;
-        SDK::UObject::GObjects = (SDK::TUObjectArray*)(base + OFF_GUObjectArray);
-        SDK::UObject::GNames   = (SDK::FNamePool*)(base + OFF_GName_Data);
-        refresh_gworld();
+        refresh_globals();
     }
 
     int sdk_check_ready(void) {
-        if (!SDK::UObject::GObjects || !SDK::UObject::GNames) return 0;
-        if (SDK::UObject::GObjects->NumElements() < 100) return 0;
-        refresh_gworld();
+        refresh_globals();
+        if (!SDK::UObject::GUObjectArray || !SDK::FName::GNames) return 0;
+        if (SDK::UObject::GetGlobalObjects().Num() < 100) return 0;
         return 1;
     }
 
@@ -123,20 +130,25 @@ extern "C" {
     // Get local player pawn via live PlayerController instance
     // ───────────────────────────────────────────────────────────
     void* sdk_get_local_pawn(void) {
-        if (!SDK::UObject::GObjects) return nullptr;
-        refresh_gworld();
+        if (!sdk_check_ready()) return nullptr;
 
-        int32_t total = SDK::UObject::GObjects->NumElements();
+        auto& objs = SDK::UObject::GetGlobalObjects();
+        int32_t total = objs.Num();
+
         for (int32_t i = 0; i < total; i++) {
-            SDK::UObject* obj = (*SDK::UObject::GObjects)[i];
-            if (!obj || !obj->Class) continue;
+            auto* item = objs.GetItemByIndex(i);
+            if (!item || !item->Object) continue;
+            if (item->IsUnreachable() || item->IsPendingKill()) continue;
 
-            std::string clsName = obj->Class->GetName();
+            SDK::UObject* obj = item->Object;
+            if (!obj->ClassPrivate) continue;
+
+            std::string clsName = obj->ClassPrivate->GetName();
             if (clsName == "Class") continue;
             if (clsName.find("PlayerController") == std::string::npos) continue;
             if (is_default_object(obj)) continue;
 
-            auto* pc = (SDK::APlayerController*)obj;
+            auto* pc = static_cast<SDK::APlayerController*>(obj);
             if (pc->AcknowledgedPawn) {
                 return pc->AcknowledgedPawn;
             }
@@ -145,19 +157,25 @@ extern "C" {
     }
 
     // ───────────────────────────────────────────────────────────
-    // Get all live player character pawns (skips CDO / UClass)
+    // Get all live player character pawns
     // ───────────────────────────────────────────────────────────
     int sdk_get_all_players(void** outArray, int maxCount) {
-        if (!SDK::UObject::GObjects || !outArray || maxCount <= 0) return 0;
+        if (!outArray || maxCount <= 0) return 0;
+        if (!sdk_check_ready()) return 0;
 
         int count = 0;
-        int32_t total = SDK::UObject::GObjects->NumElements();
+        auto& objs = SDK::UObject::GetGlobalObjects();
+        int32_t total = objs.Num();
 
         for (int32_t i = 0; i < total && count < maxCount; i++) {
-            SDK::UObject* obj = (*SDK::UObject::GObjects)[i];
-            if (!obj || !obj->Class) continue;
+            auto* item = objs.GetItemByIndex(i);
+            if (!item || !item->Object) continue;
+            if (item->IsUnreachable() || item->IsPendingKill()) continue;
 
-            std::string clsName = obj->Class->GetName();
+            SDK::UObject* obj = item->Object;
+            if (!obj->ClassPrivate) continue;
+
+            std::string clsName = obj->ClassPrivate->GetName();
             if (clsName == "Class") continue;
 
             if (clsName == "BRPlayerCharacterBase" ||
@@ -179,7 +197,7 @@ extern "C" {
         out[0] = out[1] = out[2] = 0.0f;
         if (!actor) return;
 
-        auto* a = (SDK::AActor*)actor;
+        auto* a = static_cast<SDK::AActor*>(actor);
         if (!a->RootComponent) return;
 
         SDK::FVector loc = a->RootComponent->RelativeLocation;
@@ -195,10 +213,10 @@ extern "C" {
         out[0] = out[1] = out[2] = 0.0f;
         if (!pawn) return;
 
-        auto* p = (SDK::APawn*)pawn;
+        auto* p = static_cast<SDK::APawn*>(pawn);
         if (!p->Controller) return;
 
-        auto* ctrl = (SDK::AController*)p->Controller;
+        auto* ctrl = static_cast<SDK::AController*>(p->Controller);
         SDK::FRotator r = ctrl->ControlRotation;
         out[0] = r.Pitch;
         out[1] = r.Yaw;
@@ -211,10 +229,10 @@ extern "C" {
     void sdk_set_control_rotation(void* pawn, float pitch, float yaw, float roll) {
         if (!pawn) return;
 
-        auto* p = (SDK::APawn*)pawn;
+        auto* p = static_cast<SDK::APawn*>(pawn);
         if (!p->Controller) return;
 
-        auto* ctrl = (SDK::AController*)p->Controller;
+        auto* ctrl = static_cast<SDK::AController*>(p->Controller);
         ctrl->ControlRotation.Pitch = pitch;
         ctrl->ControlRotation.Yaw   = yaw;
         ctrl->ControlRotation.Roll  = roll;
@@ -225,7 +243,7 @@ extern "C" {
     // ───────────────────────────────────────────────────────────
     void* sdk_get_player_state(void* pawn) {
         if (!pawn) return nullptr;
-        auto* p = (SDK::APawn*)pawn;
+        auto* p = static_cast<SDK::APawn*>(pawn);
         return p->PlayerState;
     }
 
