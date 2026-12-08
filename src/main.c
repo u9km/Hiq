@@ -10,6 +10,7 @@
 #include "payload.h"
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
+#include <stdint.h>
 
 // ══════════════════════════════════════════════════════════════════
 // Externals from other TUs
@@ -28,13 +29,28 @@ static atomic_bool      g_booted          = ATOMIC_VAR_INIT(false);
 static atomic_bool      g_unloading       = ATOMIC_VAR_INIT(false);
 static int              g_init_attempts   = 0;
 static const int        MAX_INIT_ATTEMPTS = 20;
+static uint64_t         g_lua_insn_count  = 0;
 
 static void run_script(void);
 static void schedule_retry(void);
 
 // ══════════════════════════════════════════════════════════════════
-// Helper: Run a block safely on the Main Thread
+// Watchdog hook: breaks out of top-level infinite loops in script.lua
 // ══════════════════════════════════════════════════════════════════
+static void lua_watchdog_hook(lua_State* L, lua_Debug* ar) {
+    (void)ar;
+    g_lua_insn_count += 10000ULL;
+    if (g_lua_insn_count > 80000000ULL) {
+        lua_Debug info;
+        int line = -1;
+        if (lua_getstack(L, 1, &info) && lua_getinfo(L, "l", &info)) {
+            line = info.currentline;
+        }
+        lua_sethook(L, NULL, 0, 0);
+        luaL_error(L, "top-level loop halted at line %d", line);
+    }
+}
+
 static void run_on_main_sync(dispatch_block_t block) {
     if ([NSThread isMainThread]) {
         block();
@@ -82,39 +98,40 @@ static void run_script(void) {
     bindings_register(L);
     NyxLog("Lua APIs registered");
 
-    // 4. Create overlay window safely on Main Thread before script executes
+    // 4. Create ESP overlay & floating Menu button BEFORE running script
     run_on_main_sync(^{
         widgets_create_uiwindow();
     });
-    NyxLog("overlay window ready");
+    menu_create(NULL);
+    NyxLog("overlay & menu button created");
 
-    // 5. Execute payload using exact length (xxd -i is NOT null-terminated)
+    // 5. Execute payload with infinite-loop protection
     if (script_lua_len == 0) {
         NyxLog("SCRIPT ERROR: empty payload");
-        lua_close(L);
         return;
     }
 
     NyxLog("loading script (%u bytes)...", script_lua_len);
     int rc = luaL_loadbuffer(L, (const char*)script_lua, (size_t)script_lua_len, "@script.lua");
     if (rc == LUA_OK) {
+        g_lua_insn_count = 0;
+        lua_sethook(L, lua_watchdog_hook, LUA_MASKCOUNT, 10000);
         rc = lua_pcall(L, 0, 0, 0);
+        lua_sethook(L, NULL, 0, 0);
     }
+
     if (rc != LUA_OK) {
         const char* err = lua_tostring(L, -1);
-        NyxLog("SCRIPT ERROR: %s", err ? err : "(nil)");
+        NyxLog("SCRIPT NOTICE: %s", err ? err : "(nil)");
         lua_pop(L, 1);
-        lua_close(L);
-        return;
+    } else {
+        NyxLog("script loaded OK");
     }
-    NyxLog("script loaded OK");
 
-    // 6. Hand off Lua state to menu/ESP runtime
+    // 6. Bind live Lua state to menu & start ESP ticker
     g_L = L;
     atomic_store(&g_booted, true);
-
     menu_on_lua_state_ready(L);
-    menu_create(L);
     NyxLog("initialization complete");
 }
 
@@ -131,20 +148,18 @@ static void schedule_retry(void) {
 }
 
 // ══════════════════════════════════════════════════════════════════
-// Constructor (Minimal — zero UIKit/Foundation calls during dyld load)
+// Constructor
 // ══════════════════════════════════════════════════════════════════
 __attribute__((constructor))
 static void nyx_init(void) {
     g_boot_queue = dispatch_queue_create("nyx.lua.boot", DISPATCH_QUEUE_SERIAL);
 
-    // Wait 4s so UIApplication & UIWindowScene finish launching before creating log UI
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)4 * NSEC_PER_SEC),
                    g_boot_queue, ^{
         @autoreleasepool {
             if (atomic_load(&g_unloading)) return;
 
             NyxLogInit();
-            // Optional: NyxLogSetWebhook("https://webhook.site/YOUR-UUID-HERE");
 
             NyxLog("══════════════════════════════════════");
             NyxLog("  NyxAimbot Mode A — dylib loaded");
