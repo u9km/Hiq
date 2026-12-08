@@ -28,22 +28,40 @@ jobs:
         run: |
           brew install ldid || true
           git clone --depth=1 --recursive https://github.com/theos/theos.git "$THEOS"
-          mkdir -p "$THEOS/sdks" "$THEOS/include" "$THEOS/lib"
+          mkdir -p "$THEOS/sdks" "$THEOS/include" "$THEOS/lib" "$THEOS/lib/iphone/rootless"
           printf '#pragma once\n#ifdef __cplusplus\nextern "C" {\n#endif\nvoid MSHookFunction(void *symbol, void *replace, void **result);\n#ifdef __cplusplus\n}\n#endif\n' > "$THEOS/include/substrate.h"
           printf -- '--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios, arm64e-ios ]\ninstall-name: /Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate\nexports:\n  - targets: [ arm64-ios, arm64e-ios ]\n    symbols: [ _MSHookFunction ]\n...\n' > "$THEOS/lib/libsubstrate.tbd"
+          cp "$THEOS/lib/libsubstrate.tbd" "$THEOS/lib/iphone/rootless/libsubstrate.tbd"
 
-      - name: Extract SDK
+      - name: Extract SDK and PUBGM Headers
         run: |
+          rm -rf /tmp/sdk_extract src/SDK
           mkdir -p /tmp/sdk_extract
           unzip -q sdk.zip -d /tmp/sdk_extract
-          SDK_PATH=$(find /tmp/sdk_extract -maxdepth 4 -type d -name "iPhoneOS*.sdk" | head -n 1)
-          test -n "$SDK_PATH" || (echo "No iPhoneOS.sdk in sdk.zip" && exit 1)
-          cp -R "$SDK_PATH" "$THEOS/sdks/"
+
+          IOS_SDK=$(find /tmp/sdk_extract -maxdepth 4 -type d -name "iPhoneOS*.sdk" | head -n 1)
+          if [ -n "$IOS_SDK" ]; then
+            cp -R "$IOS_SDK" "$THEOS/sdks/"
+          else
+            XCODE_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+            cp -R "$XCODE_SDK" "$THEOS/sdks/iPhoneOS.sdk"
+          fi
+
+          HDR=$(find . /tmp/sdk_extract -maxdepth 5 -type f -name "PUBGM_Basic.hpp" | head -n 1)
+          if [ -z "$HDR" ]; then
+            echo "PUBGM_Basic.hpp not found! Contents of sdk.zip:"
+            unzip -l sdk.zip | head -n 40
+            exit 1
+          fi
+          HDR_DIR=$(dirname "$HDR")
+          echo "Found PUBGM headers in: $HDR_DIR"
+          mkdir -p src/SDK
+          cp -R "$HDR_DIR"/* src/SDK/
 
       - name: Sync Lua and Makefile
         run: |
           python3 -c 'import pathlib; p=pathlib.Path("src/main.mm"); s=pathlib.Path("script.lua"); t=p.read_text(); a="R\"NYX_LUA(\n"; b="\n)NYX_LUA\";"; i=t.find(a); j=t.find(b,i); s.exists() and i!=-1 and j!=-1 and p.write_text(t[:i+len(a)]+s.read_text(errors="ignore")+t[j:])'
-          printf 'TARGET := iphone:clang:latest:14.0\nARCHS := arm64\ninclude $(THEOS)/makefiles/common.mk\nTWEAK_NAME := NYXRuntime\nNYXRuntime_FILES := src/main.mm src/sdk_impl.c\nNYXRuntime_CFLAGS := -fobjc-arc -std=c++17 -x objective-c++ -O2 -fvisibility=hidden -Wno-unused-function -Wno-deprecated-declarations\nNYXRuntime_CCFLAGS := -std=c++17 -O2 -fvisibility=hidden\nNYXRuntime_FRAMEWORKS := Foundation\nNYXRuntime_LDFLAGS := -Wl,-dead_strip\ninclude $(THEOS_MAKE_PATH)/tweak.mk\n' > Makefile
+          printf 'TARGET := iphone:clang:latest:14.0\nARCHS := arm64\ninclude $(THEOS)/makefiles/common.mk\nTWEAK_NAME := NYXRuntime\nNYXRuntime_FILES := src/main.mm src/sdk_impl.c\nNYXRuntime_CFLAGS := -fobjc-arc -std=c++17 -x objective-c++ -O2 -fvisibility=hidden -I. -Isrc -Wno-unused-function -Wno-deprecated-declarations\nNYXRuntime_CCFLAGS := -std=c++17 -O2 -fvisibility=hidden -I. -Isrc\nNYXRuntime_FRAMEWORKS := Foundation\nNYXRuntime_LDFLAGS := -Wl,-dead_strip\ninclude $(THEOS_MAKE_PATH)/tweak.mk\n' > Makefile
           printf 'Package: com.nyx.runtime\nName: NYXRuntime\nVersion: 1.0.0\nArchitecture: iphoneos-arm64\nDescription: Headless Lua Runtime\nMaintainer: NYX\nAuthor: NYX\nSection: Tweaks\n' > control
 
       - name: Build
