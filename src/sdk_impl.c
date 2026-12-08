@@ -20,10 +20,12 @@
 #define VA_GWorld_Func          0x10223CD4CULL
 #define VA_ActorArray_Func      0x106800304ULL
 
-// ULevel encrypted ActorArray offset (0xA0 standard in UE4 PUBG iOS;
-// set to 0x0ULL if VA_ActorArray_Func takes ULevel* directly)
 #define USE_ACTOR_ARRAY_DECRYPT 1
 #define OFF_LEVEL_ACTORS_ENC    0xA0ULL
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 // ══════════════════════════════════════════════════════════════════
 // Runtime State
@@ -32,6 +34,8 @@ static uintptr_t               g_slide       = 0;
 static bool                    g_slide_init  = false;
 static SDK::UWorld*            g_world       = nullptr;
 static SDK::APlayerController* g_cached_pc   = nullptr;
+static float                   g_screen_w    = 844.0f;
+static float                   g_screen_h    = 390.0f;
 
 struct RawTArray {
     uintptr_t Data;
@@ -39,12 +43,11 @@ struct RawTArray {
     int32_t   Max;
 };
 
-// Zero-allocation fixed hash table for UClass* -> isPlayerCharacter
 struct ClassCacheEntry {
     uintptr_t cls_ptr;
     int8_t    state; // 0 = empty, 1 = not player, 2 = player
 };
-static constexpr size_t CLASS_CACHE_SIZE = 512; // power of 2
+static constexpr size_t CLASS_CACHE_SIZE = 512;
 static ClassCacheEntry  g_class_cache[CLASS_CACHE_SIZE] = {};
 static uintptr_t        g_cache_world = 0;
 
@@ -123,7 +126,6 @@ static bool is_valid_uobject_ptr(uintptr_t addr) {
     if (!is_valid_ptr(addr)) return false;
     uintptr_t vtable = 0;
     uintptr_t cls    = 0;
-    // UObject layout (0x28): +0x00 VTable, +0x10 ClassPrivate
     if (!safe_read(addr + 0x00, vtable) || !is_valid_ptr(vtable)) return false;
     if (!safe_read(addr + 0x10, cls)    || !is_valid_ptr(cls))    return false;
     return true;
@@ -134,8 +136,6 @@ static bool is_valid_name_array(uintptr_t addr) {
     uintptr_t first_chunk = 0;
     int32_t   num_elems   = 0;
     int32_t   num_chunks  = 0;
-    // TStaticIndirectArrayThreadSafeRead<FNameEntry, 2M, 16384>:
-    // Chunks[128] = 0x400, NumElements = +0x400, NumChunks = +0x404
     if (!safe_read(addr + 0x000, first_chunk) || !is_valid_ptr(first_chunk)) return false;
     if (!safe_read(addr + 0x400, num_elems))  return false;
     if (!safe_read(addr + 0x404, num_chunks)) return false;
@@ -193,7 +193,7 @@ static bool is_player_class(SDK::UClass* cls) {
 }
 
 // ══════════════════════════════════════════════════════════════════
-// SFINAE Traits for Engine_classes.hpp Fast Paths
+// SFINAE Traits
 // ══════════════════════════════════════════════════════════════════
 template <typename T, typename = void>
 struct has_persistent_level : std::false_type {};
@@ -215,15 +215,29 @@ struct has_player_ctrl : std::false_type {};
 template <typename T>
 struct has_player_ctrl<T, std::void_t<decltype(std::declval<T*>()->PlayerController)>> : std::true_type {};
 
+template <typename T, typename = void>
+struct has_cam_mgr : std::false_type {};
+template <typename T>
+struct has_cam_mgr<T, std::void_t<decltype(std::declval<T*>()->PlayerCameraManager)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_cam_cache_priv : std::false_type {};
+template <typename T>
+struct has_cam_cache_priv<T, std::void_t<decltype(std::declval<T*>()->CameraCachePrivate)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_cam_cache : std::false_type {};
+template <typename T>
+struct has_cam_cache<T, std::void_t<decltype(std::declval<T*>()->CameraCache)>> : std::true_type {};
+
 // ══════════════════════════════════════════════════════════════════
-// Encrypted Globals Resolution (GObjects, GNames, GWorld, Actors)
+// Encrypted Globals Resolution
 // ══════════════════════════════════════════════════════════════════
 typedef uintptr_t (*DecryptFn_t)(uintptr_t);
 
 static void refresh_globals(void) {
     uintptr_t slide = ue_slide();
 
-    // 1. Resolve GUObjectArray (supports direct struct or pointer-to-struct)
     if (!SDK::UObject::GUObjectArray) {
         uintptr_t obj_arr_addr = slide + VA_GUObjectArray;
         if (is_valid_ptr(obj_arr_addr)) {
@@ -244,7 +258,6 @@ static void refresh_globals(void) {
         }
     }
 
-    // 2. Resolve GNames via VA_GName_Func(VA_GName_Data)
     if (!SDK::FName::GNames || !is_valid_name_array(reinterpret_cast<uintptr_t>(SDK::FName::GNames))) {
         uintptr_t gname_data_addr = slide + VA_GName_Data;
         uintptr_t probe = 0;
@@ -263,7 +276,6 @@ static void refresh_globals(void) {
         }
     }
 
-    // 3. Resolve GWorld via VA_GWorld_Func(VA_GWorld_Data)
     SDK::UWorld* new_world = nullptr;
     uintptr_t gworld_data_addr = slide + VA_GWorld_Data;
     uintptr_t probe_w = 0;
@@ -350,6 +362,61 @@ static SDK::APlayerController* get_local_pc_from_world(void) {
         }
     }
     return nullptr;
+}
+
+static bool get_camera_pov(SDK::APlayerController* pc, SDK::FVector& outLoc, SDK::FRotator& outRot, float& outFov) {
+    outFov = 80.0f;
+    if constexpr (has_cam_mgr<SDK::APlayerController>::value) {
+        if (pc && is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pc))) {
+            uintptr_t mgr_addr = 0;
+            if (safe_read(reinterpret_cast<uintptr_t>(&pc->PlayerCameraManager), mgr_addr) &&
+                is_valid_uobject_ptr(mgr_addr)) {
+                auto* mgr = reinterpret_cast<SDK::APlayerCameraManager*>(strip_ptr(mgr_addr));
+                if constexpr (has_cam_cache_priv<SDK::APlayerCameraManager>::value) {
+                    SDK::FMinimalViewInfo pov{};
+                    if (safe_read(reinterpret_cast<uintptr_t>(&mgr->CameraCachePrivate.POV), pov) &&
+                        std::isfinite(pov.Location.X) && std::isfinite(pov.FOV) && pov.FOV > 10.0f && pov.FOV < 170.0f) {
+                        outLoc = pov.Location;
+                        outRot = pov.Rotation;
+                        outFov = pov.FOV;
+                        return true;
+                    }
+                } else if constexpr (has_cam_cache<SDK::APlayerCameraManager>::value) {
+                    SDK::FMinimalViewInfo pov{};
+                    if (safe_read(reinterpret_cast<uintptr_t>(&mgr->CameraCache.POV), pov) &&
+                        std::isfinite(pov.Location.X) && std::isfinite(pov.FOV) && pov.FOV > 10.0f && pov.FOV < 170.0f) {
+                        outLoc = pov.Location;
+                        outRot = pov.Rotation;
+                        outFov = pov.FOV;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!pc || !is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pc))) return false;
+    uintptr_t pawn_addr = 0;
+    if (!safe_read(reinterpret_cast<uintptr_t>(&pc->AcknowledgedPawn), pawn_addr) ||
+        !is_valid_uobject_ptr(pawn_addr)) {
+        return false;
+    }
+
+    auto* pawn = reinterpret_cast<SDK::APawn*>(strip_ptr(pawn_addr));
+    uintptr_t root_addr = 0;
+    if (!safe_read(reinterpret_cast<uintptr_t>(&pawn->RootComponent), root_addr) ||
+        !is_valid_uobject_ptr(root_addr)) {
+        return false;
+    }
+
+    auto* root = reinterpret_cast<SDK::USceneComponent*>(strip_ptr(root_addr));
+    if (!safe_read(reinterpret_cast<uintptr_t>(&root->RelativeLocation), outLoc)) return false;
+    outLoc.Z += 65.0f;
+
+    if (!safe_read(reinterpret_cast<uintptr_t>(&pc->ControlRotation), outRot)) {
+        outRot = SDK::FRotator{};
+    }
+    return true;
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -453,9 +520,21 @@ namespace SDK {
 }
 
 // ══════════════════════════════════════════════════════════════════
-// Public C ABI (used by bindings.c / overlay.mm / menu.mm)
+// Public C ABI
 // ══════════════════════════════════════════════════════════════════
 extern "C" {
+
+    void sdk_set_screen_size(float width, float height) {
+        if (std::isfinite(width) && std::isfinite(height) && width > 50.0f && height > 50.0f) {
+            g_screen_w = width;
+            g_screen_h = height;
+        }
+    }
+
+    void sdk_get_screen_size(float* outW, float* outH) {
+        if (outW) *outW = g_screen_w;
+        if (outH) *outH = g_screen_h;
+    }
 
     void sdk_init(void) {
         g_cached_pc = nullptr;
@@ -482,13 +561,11 @@ extern "C" {
             return nullptr;
         }
 
-        // 1. O(1) fast path via UWorld -> OwningGameInstance -> LocalPlayers[0]
         if (SDK::APlayerController* world_pc = get_local_pc_from_world()) {
             g_cached_pc = world_pc;
             return world_pc;
         }
 
-        // 2. O(1) cached live PlayerController check
         if (g_cached_pc && is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(g_cached_pc))) {
             int32_t idx = -1;
             if (safe_read(reinterpret_cast<uintptr_t>(&g_cached_pc->InternalIndex), idx) && idx >= 0) {
@@ -502,7 +579,6 @@ extern "C" {
         }
         g_cached_pc = nullptr;
 
-        // 3. Fallback scan via GUObjectArray
         auto& objs = SDK::UObject::GetGlobalObjects();
         int32_t total = objs.Num();
 
@@ -548,7 +624,6 @@ extern "C" {
 
         int count = 0;
 
-        // 1. Ultra-fast path: decrypted ULevel->Actors via VA_ActorArray_Func
         RawTArray actors{};
         if (get_decrypted_actors(actors)) {
             int32_t limit = actors.Count < 4096 ? actors.Count : 4096;
@@ -564,7 +639,6 @@ extern "C" {
             return count;
         }
 
-        // 2. Automatic fallback: scan GUObjectArray if ActorArray is not ready
         auto& objs = SDK::UObject::GetGlobalObjects();
         int32_t total = objs.Num();
 
@@ -604,14 +678,70 @@ extern "C" {
         }
     }
 
-    float sdk_get_distance(void* actorA, void* actorB) {
-        float a[3], b[3];
-        sdk_get_actor_location(actorA, a);
-        sdk_get_actor_location(actorB, b);
-        float dx = a[0] - b[0];
-        float dy = a[1] - b[1];
-        float dz = a[2] - b[2];
-        return std::sqrt(dx * dx + dy * dy + dz * dz) * 0.01f; // UE units -> meters
+    int sdk_get_camera_pov(float locOut[3], float rotOut[3], float* fovOut) {
+        if (locOut) { locOut[0] = locOut[1] = locOut[2] = 0.0f; }
+        if (rotOut) { rotOut[0] = rotOut[1] = rotOut[2] = 0.0f; }
+        if (fovOut) { *fovOut = 80.0f; }
+
+        auto* pc = static_cast<SDK::APlayerController*>(sdk_get_local_controller());
+        SDK::FVector  camLoc{};
+        SDK::FRotator camRot{};
+        float         fov = 80.0f;
+        if (!get_camera_pov(pc, camLoc, camRot, fov)) return 0;
+
+        if (locOut) { locOut[0] = camLoc.X; locOut[1] = camLoc.Y; locOut[2] = camLoc.Z; }
+        if (rotOut) { rotOut[0] = camRot.Pitch; rotOut[1] = camRot.Yaw; rotOut[2] = camRot.Roll; }
+        if (fovOut) { *fovOut = fov; }
+        return 1;
+    }
+
+    int sdk_world_to_screen(const float world[3], float screenOut[2]) {
+        screenOut[0] = screenOut[1] = -9999.0f;
+        if (!world || !std::isfinite(world[0]) || !std::isfinite(world[1]) || !std::isfinite(world[2])) {
+            return 0;
+        }
+
+        auto* pc = static_cast<SDK::APlayerController*>(sdk_get_local_controller());
+        SDK::FVector  camLoc{};
+        SDK::FRotator camRot{};
+        float         fov = 80.0f;
+        if (!get_camera_pov(pc, camLoc, camRot, fov)) return 0;
+
+        const float deg2rad = static_cast<float>(M_PI / 180.0);
+        float sp = std::sin(camRot.Pitch * deg2rad);
+        float cp = std::cos(camRot.Pitch * deg2rad);
+        float sy = std::sin(camRot.Yaw   * deg2rad);
+        float cy = std::cos(camRot.Yaw   * deg2rad);
+        float sr = std::sin(camRot.Roll  * deg2rad);
+        float cr = std::cos(camRot.Roll  * deg2rad);
+
+        float fwdX = cp * cy,                       fwdY = cp * sy,                       fwdZ = sp;
+        float rgtX = sr * sp * cy - cr * sy,        rgtY = sr * sp * sy + cr * cy,        rgtZ = -sr * cp;
+        float upX  = -(cr * sp * cy + sr * sy),     upY  = cy * sr - cr * sp * sy,        upZ  = cr * cp;
+
+        float dx = world[0] - camLoc.X;
+        float dy = world[1] - camLoc.Y;
+        float dz = world[2] - camLoc.Z;
+
+        float tx = dx * rgtX + dy * rgtY + dz * rgtZ;
+        float ty = dx * upX  + dy * upY  + dz * upZ;
+        float tz = dx * fwdX + dy * fwdY + dz * fwdZ;
+
+        if (tz < 1.0f) return 0;
+
+        float halfW = g_screen_w * 0.5f;
+        float halfH = g_screen_h * 0.5f;
+        float tanHalfFov = std::tan((fov * 0.5f) * deg2rad);
+        if (tanHalfFov <= 0.001f) tanHalfFov = 0.839f;
+
+        float sx    = halfW + tx * (halfW / tanHalfFov) / tz;
+        float sy_px = halfH - ty * (halfW / tanHalfFov) / tz;
+
+        screenOut[0] = sx;
+        screenOut[1] = sy_px;
+
+        return (sx >= -100.0f && sx <= g_screen_w + 100.0f &&
+                sy_px >= -100.0f && sy_px <= g_screen_h + 100.0f) ? 1 : 0;
     }
 
     void sdk_get_actor_name(void* actor, char* outBuf, int bufSize) {
@@ -628,15 +758,23 @@ extern "C" {
 
     void sdk_get_control_rotation(void* pawn, float out[3]) {
         out[0] = out[1] = out[2] = 0.0f;
+        if (auto* pc = static_cast<SDK::APlayerController*>(sdk_get_local_controller())) {
+            SDK::FRotator rot{};
+            if (safe_read(reinterpret_cast<uintptr_t>(&pc->ControlRotation), rot) &&
+                std::isfinite(rot.Pitch) && std::isfinite(rot.Yaw) && std::isfinite(rot.Roll)) {
+                out[0] = rot.Pitch;
+                out[1] = rot.Yaw;
+                out[2] = rot.Roll;
+                return;
+            }
+        }
         if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pawn))) return;
-
         auto* p = static_cast<SDK::APawn*>(pawn);
         uintptr_t ctrl_addr = 0;
         if (!safe_read(reinterpret_cast<uintptr_t>(&p->Controller), ctrl_addr) ||
             !is_valid_uobject_ptr(ctrl_addr)) {
             return;
         }
-
         auto* ctrl = reinterpret_cast<SDK::AController*>(strip_ptr(ctrl_addr));
         SDK::FRotator rot{};
         if (safe_read(reinterpret_cast<uintptr_t>(&ctrl->ControlRotation), rot) &&
@@ -649,15 +787,20 @@ extern "C" {
 
     void sdk_set_control_rotation(void* pawn, float pitch, float yaw, float roll) {
         if (!std::isfinite(pitch) || !std::isfinite(yaw) || !std::isfinite(roll)) return;
-        if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pawn))) return;
 
+        if (auto* pc = static_cast<SDK::APlayerController*>(sdk_get_local_controller())) {
+            pc->ControlRotation.Pitch = pitch;
+            pc->ControlRotation.Yaw   = yaw;
+            pc->ControlRotation.Roll  = roll;
+        }
+
+        if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pawn))) return;
         auto* p = static_cast<SDK::APawn*>(pawn);
         uintptr_t ctrl_addr = 0;
         if (!safe_read(reinterpret_cast<uintptr_t>(&p->Controller), ctrl_addr) ||
             !is_valid_uobject_ptr(ctrl_addr)) {
             return;
         }
-
         auto* ctrl = reinterpret_cast<SDK::AController*>(strip_ptr(ctrl_addr));
         ctrl->ControlRotation.Pitch = pitch;
         ctrl->ControlRotation.Yaw   = yaw;
@@ -666,7 +809,6 @@ extern "C" {
 
     void* sdk_get_player_state(void* pawn) {
         if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pawn))) return nullptr;
-
         auto* p = static_cast<SDK::APawn*>(pawn);
         uintptr_t ps_addr = 0;
         if (safe_read(reinterpret_cast<uintptr_t>(&p->PlayerState), ps_addr) &&
