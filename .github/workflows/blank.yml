@@ -5,13 +5,16 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
-  THEOS: /tmp/theos
   TWEAK_NAME: NYXRuntime
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -24,36 +27,23 @@ jobs:
           test -f sdk.zip || (echo "Missing sdk.zip" && exit 1)
           ls -lh src/main.mm src/sdk_impl.c src/SDK_NYX.hpp sdk.zip
 
-      - name: Install Theos and ldid
-        run: |
-          brew install ldid || true
-          rm -rf "$THEOS"
-          git clone --depth=1 --recursive https://github.com/theos/theos.git "$THEOS"
-          mkdir -p "$THEOS/sdks" "$THEOS/include" "$THEOS/lib" "$THEOS/lib/iphone/rootless"
-          printf '#pragma once\n#ifdef __cplusplus\nextern "C" {\n#endif\nvoid MSHookFunction(void *symbol, void *replace, void **result);\n#ifdef __cplusplus\n}\n#endif\n' > "$THEOS/include/substrate.h"
-          printf -- '--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-ios, arm64e-ios ]\ninstall-name: /Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate\nexports:\n  - targets: [ arm64-ios, arm64e-ios ]\n    symbols: [ _MSHookFunction ]\n...\n' > "$THEOS/lib/libsubstrate.tbd"
-          cp "$THEOS/lib/libsubstrate.tbd" "$THEOS/lib/iphone/rootless/libsubstrate.tbd"
+      - name: Setup Theos on Linux
+        uses: waruhachi/theos-action@v2.6.6
+        with:
+          theos-src: 'theos/theos'
+          theos-branch: 'master'
+          sdks-src: 'theos/sdks'
+          sdks-branch: 'master'
 
-      - name: Extract SDK and Auto-Fix Prefix
+      - name: Extract PUBGM Headers and Auto-Fix Prefix
         run: |
           rm -rf /tmp/sdk_extract src/SDK
           mkdir -p /tmp/sdk_extract src/SDK
           unzip -q sdk.zip -d /tmp/sdk_extract
-
-          IOS_SDK=$(find /tmp/sdk_extract -maxdepth 4 -type d -name "iPhoneOS*.sdk" | head -n 1)
-          if [ -n "$IOS_SDK" ]; then
-            cp -R "$IOS_SDK" "$THEOS/sdks/"
-          else
-            XCODE_SDK=$(python3 -c 'import os,subprocess; print(os.path.realpath(subprocess.check_output(["xcrun","--sdk","iphoneos","--show-sdk-path"]).decode().strip()))')
-            cp -R "$XCODE_SDK" "$THEOS/sdks/"
-          fi
-
           HDR=$(find /tmp/sdk_extract -type f \( -name "*Basic.hpp" -o -name "*Engine_classes.hpp" \) | head -n 1)
           test -n "$HDR" || (echo "No SDK headers found in sdk.zip" && exit 1)
           HDR_DIR=$(dirname "$HDR")
-          echo "Found SDK headers in: $HDR_DIR"
           cp -R "$HDR_DIR"/. src/SDK/
-
           python3 -c 'import pathlib; d=pathlib.Path("src/SDK"); f=next(d.glob("*Basic.hpp"),None) or next(d.glob("*Engine_classes.hpp"),None); pref=f.name.replace("Basic.hpp","").replace("Engine_classes.hpp","") if f else None; print("Detected SDK prefix:", repr(pref)); p=pathlib.Path("src/SDK_NYX.hpp"); (pref is not None and not (d/"PUBGM_Basic.hpp").exists()) and p.write_text(p.read_text(errors="ignore").replace("SDK/PUBGM_", "SDK/" + pref))'
           grep -n '#include' src/SDK_NYX.hpp || true
 
@@ -66,7 +56,7 @@ jobs:
       - name: Build
         run: |
           make clean || true
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless -j4 || make package FINALPACKAGE=1 -j4
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless -j$(nproc) || make package FINALPACKAGE=1 -j$(nproc)
 
       - name: Sign Dylib
         run: |
@@ -74,8 +64,8 @@ jobs:
           DYLIB=$(find .theos/obj -type f -name "NYXRuntime.dylib" | head -n 1)
           test -n "$DYLIB" || (echo "Dylib not built" && exit 1)
           cp "$DYLIB" dist/NYXRuntime.dylib
-          strip -x dist/NYXRuntime.dylib || true
-          ldid -S dist/NYXRuntime.dylib
+          LDID_BIN=$(command -v ldid || find "${THEOS:-$HOME/theos}" -type f -name "ldid" | head -n 1)
+          if [ -n "$LDID_BIN" ]; then "$LDID_BIN" -S dist/NYXRuntime.dylib; fi
           cp packages/*.deb dist/ 2>/dev/null || true
           ls -lh dist/
 
