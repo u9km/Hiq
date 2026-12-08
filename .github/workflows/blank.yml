@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 env:
-  THEOS: ${{ runner.temp }}/theos
+  THEOS: /tmp/theos
   TWEAK_NAME: NYXRuntime
 
 jobs:
@@ -27,6 +27,7 @@ jobs:
       - name: Install Theos and ldid
         run: |
           brew install ldid || true
+          rm -rf "$THEOS"
           git clone --depth=1 --recursive https://github.com/theos/theos.git "$THEOS"
           mkdir -p "$THEOS/sdks" "$THEOS/include" "$THEOS/lib" "$THEOS/lib/iphone/rootless"
           printf '#pragma once\n#ifdef __cplusplus\nextern "C" {\n#endif\nvoid MSHookFunction(void *symbol, void *replace, void **result);\n#ifdef __cplusplus\n}\n#endif\n' > "$THEOS/include/substrate.h"
@@ -43,8 +44,8 @@ jobs:
           if [ -n "$IOS_SDK" ]; then
             cp -R "$IOS_SDK" "$THEOS/sdks/"
           else
-            XCODE_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-            cp -R "$XCODE_SDK" "$THEOS/sdks/iPhoneOS.sdk"
+            XCODE_SDK=$(python3 -c 'import os,subprocess; print(os.path.realpath(subprocess.check_output(["xcrun","--sdk","iphoneos","--show-sdk-path"]).decode().strip()))')
+            cp -R "$XCODE_SDK" "$THEOS/sdks/"
           fi
 
           HDR=$(find . /tmp/sdk_extract -maxdepth 5 -type f -name "PUBGM_Basic.hpp" | head -n 1)
