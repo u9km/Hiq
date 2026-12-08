@@ -1,4 +1,4 @@
-name: Build NyxAimbot Dylib
+name: Build NyxAimbot (Linux)
 
 on:
   push:
@@ -7,42 +7,30 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15          # ← بدّل من macos-14
+    runs-on: ubuntu-latest          # ← Linux، ما فيه طابور macOS
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Verify runner
-        run: |
-          uname -m
-          xcodebuild -version
-
-      - name: Install dependencies
-        run: |
-          brew install ldid xz
+      - uses: actions/checkout@v4
 
       - name: Setup Theos
-        run: |
-          export THEOS=$HOME/theos
-          git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
-          mkdir -p $THEOS/sdks
-          curl -L https://github.com/theos/sdks/archive/refs/heads/master.tar.gz | tar xz -C /tmp
-          mv /tmp/sdks-master/* $THEOS/sdks/ 2>/dev/null || true
-          echo "THEOS=$THEOS" >> $GITHUB_ENV
-          echo "$THEOS/bin" >> $GITHUB_PATH
+        uses: Randomblock1/theos-action@v1
+        with:
+          theos-dir: 'theos'
 
       - name: Generate payload.h
         run: |
+          mkdir -p src
           xxd -i script.lua > src/payload.h
           head -2 src/payload.h
 
-      - name: Build dylib
+      - name: Build
         run: |
+          export THEOS=${{ github.workspace }}/theos
+          export PATH=$THEOS/bin:$PATH
           make clean || true
           make package FINALPACKAGE=1
           find .theos -name "*.dylib"
 
-      - name: Upload artifact
+      - name: Upload
         uses: actions/upload-artifact@v4
         with:
           name: NyxAimbot-dylib
