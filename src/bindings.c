@@ -1,97 +1,271 @@
+// src/bindings.c — Safe Lua 5.4 <-> SDK C ABI bindings
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
 #include "types.h"
 #include "widgets.h"
+#include <math.h>
 #include <string.h>
 #include <stdlib.h>
-
-// Forward declare sdk functions (C ABI)
-typedef struct SDK_APawn SDK_APawn;
-typedef struct SDK_APlayerCharacter SDK_APlayerCharacter;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
     void   sdk_init(void);
+    int    sdk_check_ready(void);
+    void*  sdk_get_world(void);
+    void*  sdk_get_local_controller(void);
     void*  sdk_get_local_pawn(void);
     int    sdk_get_all_players(void** outArray, int maxCount);
+    void   sdk_get_actor_location(void* actor, float out[3]);
+    void   sdk_get_actor_name(void* actor, char* outBuf, int bufSize);
+    void   sdk_get_control_rotation(void* pawn, float out[3]);
+    void   sdk_set_control_rotation(void* pawn, float pitch, float yaw, float roll);
+    void*  sdk_get_player_state(void* pawn);
+    int    sdk_is_alive(void* pawn);
 #ifdef __cplusplus
 }
 #endif
 
-// Actor userdata
-typedef struct { void* ptr; } ActorUD;
+#define MT_ACTOR "Actor"
+#define MT_PC    "PlayerController"
+
+// ══════════════════════════════════════════════════════════════════
+// Userdata Helpers
+// ══════════════════════════════════════════════════════════════════
+typedef struct {
+    void* ptr;
+} ActorUD;
+
+static void* get_obj_ptr(lua_State* L, int idx) {
+    ActorUD* ud = (ActorUD*)luaL_testudata(L, idx, MT_ACTOR);
+    if (ud) return ud->ptr;
+    ud = (ActorUD*)luaL_testudata(L, idx, MT_PC);
+    if (ud) return ud->ptr;
+    if (lua_islightuserdata(L, idx)) {
+        return lua_touserdata(L, idx);
+    }
+    return NULL;
+}
+
+static void push_actor(lua_State* L, void* obj) {
+    if (!obj) {
+        lua_pushnil(L);
+        return;
+    }
+    ActorUD* ud = (ActorUD*)lua_newuserdata(L, sizeof(ActorUD));
+    ud->ptr = obj;
+    luaL_getmetatable(L, MT_ACTOR);
+    lua_setmetatable(L, -2);
+}
+
+static void push_pc(lua_State* L, void* obj) {
+    if (!obj) {
+        lua_pushnil(L);
+        return;
+    }
+    ActorUD* ud = (ActorUD*)lua_newuserdata(L, sizeof(ActorUD));
+    ud->ptr = obj;
+    luaL_getmetatable(L, MT_PC);
+    lua_setmetatable(L, -2);
+}
+
+static void push_vec3_table(lua_State* L, float x, float y, float z) {
+    lua_createtable(L, 0, 3);
+    lua_pushnumber(L, (lua_Number)x); lua_setfield(L, -2, "X");
+    lua_pushnumber(L, (lua_Number)y); lua_setfield(L, -2, "Y");
+    lua_pushnumber(L, (lua_Number)z); lua_setfield(L, -2, "Z");
+}
+
+static void push_rot_table(lua_State* L, float pitch, float yaw, float roll) {
+    lua_createtable(L, 0, 3);
+    lua_pushnumber(L, (lua_Number)pitch); lua_setfield(L, -2, "Pitch");
+    lua_pushnumber(L, (lua_Number)yaw);   lua_setfield(L, -2, "Yaw");
+    lua_pushnumber(L, (lua_Number)roll);  lua_setfield(L, -2, "Roll");
+}
+
+// ══════════════════════════════════════════════════════════════════
+// Actor & PlayerController Methods
+// ══════════════════════════════════════════════════════════════════
+static int obj_eq(lua_State* L) {
+    void* a = get_obj_ptr(L, 1);
+    void* b = get_obj_ptr(L, 2);
+    lua_pushboolean(L, a != NULL && a == b);
+    return 1;
+}
+
+static int obj_tostring(lua_State* L) {
+    void* p = get_obj_ptr(L, 1);
+    lua_pushfstring(L, "UObject(%p)", p);
+    return 1;
+}
 
 static int actor_get_team(lua_State* L) {
-    ActorUD* a = (ActorUD*)luaL_checkudata(L, 1, "Actor");
-    if (!a->ptr) { lua_pushinteger(L, -1); return 1; }
-    // Use ProcessEvent via SDK (will be implemented in bindings_helpers)
+    void* ptr = get_obj_ptr(L, 1);
+    if (!ptr) {
+        lua_pushinteger(L, -1);
+        return 1;
+    }
+    // TeamID requires game-specific offset/ProcessEvent in sdk_impl.c
     lua_pushinteger(L, 0);
     return 1;
 }
 
 static int actor_is_alive(lua_State* L) {
-    ActorUD* a = (ActorUD*)luaL_checkudata(L, 1, "Actor");
-    lua_pushboolean(L, a->ptr != NULL);
+    void* ptr = get_obj_ptr(L, 1);
+    lua_pushboolean(L, ptr != NULL && sdk_is_alive(ptr));
+    return 1;
+}
+
+static int actor_is_dead(lua_State* L) {
+    void* ptr = get_obj_ptr(L, 1);
+    lua_pushboolean(L, ptr == NULL || !sdk_is_alive(ptr));
     return 1;
 }
 
 static int actor_get_loc(lua_State* L) {
-    ActorUD* a = (ActorUD*)luaL_checkudata(L, 1, "Actor");
-    if (!a->ptr) { lua_pushnil(L); return 1; }
-    lua_newtable(L);
-    lua_pushnumber(L, 0); lua_setfield(L, -2, "X");
-    lua_pushnumber(L, 0); lua_setfield(L, -2, "Y");
-    lua_pushnumber(L, 0); lua_setfield(L, -2, "Z");
+    void* ptr = get_obj_ptr(L, 1);
+    if (!ptr) {
+        push_vec3_table(L, 0.0f, 0.0f, 0.0f);
+        return 1;
+    }
+    float loc[3] = {0.0f, 0.0f, 0.0f};
+    sdk_get_actor_location(ptr, loc);
+    push_vec3_table(L, loc[0], loc[1], loc[2]);
     return 1;
 }
 
 static int actor_distance(lua_State* L) {
-    (void)L;
-    lua_pushinteger(L, 0);
+    void* a = get_obj_ptr(L, 1);
+    void* b = get_obj_ptr(L, 2);
+    if (!a || !b) {
+        lua_pushnumber(L, 0.0);
+        return 1;
+    }
+    float la[3] = {0.0f, 0.0f, 0.0f};
+    float lb[3] = {0.0f, 0.0f, 0.0f};
+    sdk_get_actor_location(a, la);
+    sdk_get_actor_location(b, lb);
+    float dx = la[0] - lb[0];
+    float dy = la[1] - lb[1];
+    float dz = la[2] - lb[2];
+    // UE4 GetDistanceTo returns centimeters (raw Unreal units)
+    lua_pushnumber(L, (lua_Number)sqrtf(dx * dx + dy * dy + dz * dz));
     return 1;
 }
 
 static int actor_get_name(lua_State* L) {
-    (void)L;
-    lua_pushstring(L, "PLAYER");
+    void* ptr = get_obj_ptr(L, 1);
+    if (!ptr) {
+        lua_pushstring(L, "");
+        return 1;
+    }
+    char nameBuf[128] = {0};
+    sdk_get_actor_name(ptr, nameBuf, (int)sizeof(nameBuf));
+    lua_pushstring(L, nameBuf[0] ? nameBuf : "PLAYER");
     return 1;
 }
 
-static void push_actor(lua_State* L, void* obj) {
-    if (!obj) { lua_pushnil(L); return; }
-    ActorUD* ud = (ActorUD*)lua_newuserdata(L, sizeof(ActorUD));
-    ud->ptr = obj;
-    luaL_getmetatable(L, "Actor");
-    lua_setmetatable(L, -2);
+static int actor_get_player_state(lua_State* L) {
+    void* ptr = get_obj_ptr(L, 1);
+    push_actor(L, ptr ? sdk_get_player_state(ptr) : NULL);
+    return 1;
+}
+
+static int actor_get_ctrl_rot(lua_State* L) {
+    void* pawn = NULL;
+    if (luaL_testudata(L, 1, MT_PC)) {
+        pawn = sdk_get_local_pawn();
+    } else {
+        pawn = get_obj_ptr(L, 1);
+    }
+    float rot[3] = {0.0f, 0.0f, 0.0f};
+    if (pawn) {
+        sdk_get_control_rotation(pawn, rot);
+    }
+    push_rot_table(L, rot[0], rot[1], rot[2]);
+    return 1;
+}
+
+static int actor_set_ctrl_rot(lua_State* L) {
+    void* pawn = NULL;
+    if (luaL_testudata(L, 1, MT_PC)) {
+        pawn = sdk_get_local_pawn();
+    } else {
+        pawn = get_obj_ptr(L, 1);
+    }
+    if (!pawn) return 0;
+
+    float pitch = 0.0f, yaw = 0.0f, roll = 0.0f;
+    if (lua_istable(L, 2) || lua_isuserdata(L, 2)) {
+        lua_getfield(L, 2, "Pitch"); pitch = (float)lua_tonumber(L, -1); lua_pop(L, 1);
+        lua_getfield(L, 2, "Yaw");   yaw   = (float)lua_tonumber(L, -1); lua_pop(L, 1);
+        lua_getfield(L, 2, "Roll");  roll  = (float)lua_tonumber(L, -1); lua_pop(L, 1);
+    } else if (lua_isnumber(L, 2)) {
+        pitch = (float)lua_tonumber(L, 2);
+        yaw   = (float)luaL_optnumber(L, 3, 0.0);
+        roll  = (float)luaL_optnumber(L, 4, 0.0);
+    } else {
+        return 0;
+    }
+
+    if (isfinite(pitch) && isfinite(yaw) && isfinite(roll)) {
+        sdk_set_control_rotation(pawn, pitch, yaw, roll);
+    }
+    return 0;
+}
+
+static int pc_get_pawn(lua_State* L) {
+    (void)L;
+    push_actor(L, sdk_get_local_pawn());
+    return 1;
 }
 
 // ══════════════════════════════════════════════════════════════════
-// slua / import stubs
+// slua / CGame / GameplayData Bindings
 // ══════════════════════════════════════════════════════════════════
-static int l_stub_false(lua_State* L) { lua_pushboolean(L, 0); return 1; }
-static int l_noop(lua_State* L) { (void)L; return 0; }
+static int l_stub_false(lua_State* L) {
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
+static int l_noop(lua_State* L) {
+    (void)L;
+    return 0;
+}
 
 static int check_obj_valid(lua_State* L, int idx) {
+    if (lua_isnoneornil(L, idx)) return 0;
+
+    ActorUD* ud = (ActorUD*)luaL_testudata(L, idx, MT_ACTOR);
+    if (ud) return ud->ptr != NULL && sdk_is_alive(ud->ptr);
+
+    ud = (ActorUD*)luaL_testudata(L, idx, MT_PC);
+    if (ud) return ud->ptr != NULL;
+
     if (lua_islightuserdata(L, idx)) {
         return lua_touserdata(L, idx) != NULL;
     }
     if (lua_isuserdata(L, idx)) {
-        void* ud = lua_touserdata(L, idx);
-        if (!ud || lua_rawlen(L, idx) < sizeof(void*)) return 0;
-        return (*(void**)ud) != NULL;
+        return lua_touserdata(L, idx) != NULL;
     }
-    return !lua_isnil(L, idx);
+    return lua_toboolean(L, idx);
+}
+
+static int pick_arg_index(lua_State* L) {
+    // Supports both Module.Func(arg) and Module:Func(arg)
+    return (lua_gettop(L) >= 2 && lua_istable(L, 1)) ? 2 : 1;
 }
 
 static int l_slua_isvalid(lua_State* L) {
-    lua_pushboolean(L, check_obj_valid(L, 1));
+    int idx = pick_arg_index(L);
+    lua_pushboolean(L, check_obj_valid(L, idx));
     return 1;
 }
 
 static int l_slua_loadobject(lua_State* L) {
-    luaL_checkstring(L, 1);
+    int idx = pick_arg_index(L);
+    (void)luaL_optstring(L, idx, "");
     lua_newtable(L);
     return 1;
 }
@@ -103,7 +277,7 @@ static int l_slua_array(lua_State* L) {
 }
 
 static int l_import(lua_State* L) {
-    luaL_checkstring(L, 1);
+    (void)luaL_optstring(L, 1, "");
     lua_newtable(L);
     lua_pushcfunction(L, l_stub_false);
     lua_setfield(L, -2, "IsDedicatedServer");
@@ -111,7 +285,8 @@ static int l_import(lua_State* L) {
 }
 
 static int l_game_isvalid(lua_State* L) {
-    lua_pushboolean(L, check_obj_valid(L, 1));
+    int idx = pick_arg_index(L);
+    lua_pushboolean(L, check_obj_valid(L, idx));
     return 1;
 }
 
@@ -136,49 +311,89 @@ static int l_gpd_all_chars(lua_State* L) {
 }
 
 static int l_gpd_pc(lua_State* L) {
-    void* p = sdk_get_local_pawn();
-    if (p) lua_pushlightuserdata(L, p);
-    else lua_pushnil(L);
+    void* pc = sdk_get_local_controller();
+    push_pc(L, pc);
+    return 1;
+}
+
+static int l_get_world(lua_State* L) {
+    push_actor(L, sdk_get_world());
     return 1;
 }
 
 // ══════════════════════════════════════════════════════════════════
-// Register
+// Registration
 // ══════════════════════════════════════════════════════════════════
-void bindings_register(lua_State* L) {
-    luaL_newmetatable(L, "Actor");
-    lua_newtable(L);
-    lua_pushcfunction(L, actor_get_team);   lua_setfield(L, -2, "GetTeamID");
-    lua_pushcfunction(L, actor_is_alive);   lua_setfield(L, -2, "IsAlive");
-    lua_pushcfunction(L, actor_get_loc);    lua_setfield(L, -2, "K2_GetActorLocation");
-    lua_pushcfunction(L, actor_distance);   lua_setfield(L, -2, "GetDistanceTo");
-    lua_pushcfunction(L, actor_get_name);   lua_setfield(L, -2, "GetPlayerNameSafety");
-    lua_setfield(L, -2, "__index");
-    lua_pop(L, 1);
+static void register_actor_mt(lua_State* L) {
+    luaL_newmetatable(L, MT_ACTOR);
+
+    lua_pushcfunction(L, obj_eq);       lua_setfield(L, -2, "__eq");
+    lua_pushcfunction(L, obj_tostring); lua_setfield(L, -2, "__tostring");
 
     lua_newtable(L);
-    lua_pushcfunction(L, l_slua_isvalid);   lua_setfield(L, -2, "isValid");
-    lua_pushcfunction(L, l_slua_loadobject);lua_setfield(L, -2, "loadObject");
-    lua_pushcfunction(L, l_slua_array);     lua_setfield(L, -2, "Array");
+    lua_pushcfunction(L, actor_get_team);         lua_setfield(L, -2, "GetTeamID");
+    lua_pushcfunction(L, actor_is_alive);         lua_setfield(L, -2, "IsAlive");
+    lua_pushcfunction(L, actor_is_dead);          lua_setfield(L, -2, "IsDead");
+    lua_pushcfunction(L, actor_is_alive);         lua_setfield(L, -2, "IsValid");
+    lua_pushcfunction(L, actor_get_loc);          lua_setfield(L, -2, "K2_GetActorLocation");
+    lua_pushcfunction(L, actor_get_loc);          lua_setfield(L, -2, "GetActorLocation");
+    lua_pushcfunction(L, actor_distance);         lua_setfield(L, -2, "GetDistanceTo");
+    lua_pushcfunction(L, actor_get_name);         lua_setfield(L, -2, "GetPlayerNameSafety");
+    lua_pushcfunction(L, actor_get_name);         lua_setfield(L, -2, "GetPlayerName");
+    lua_pushcfunction(L, actor_get_player_state); lua_setfield(L, -2, "GetPlayerState");
+    lua_pushcfunction(L, actor_get_ctrl_rot);     lua_setfield(L, -2, "GetControlRotation");
+    lua_pushcfunction(L, actor_set_ctrl_rot);     lua_setfield(L, -2, "SetControlRotation");
+    lua_setfield(L, -2, "__index");
+
+    lua_pop(L, 1);
+}
+
+static void register_pc_mt(lua_State* L) {
+    luaL_newmetatable(L, MT_PC);
+
+    lua_pushcfunction(L, obj_eq);       lua_setfield(L, -2, "__eq");
+    lua_pushcfunction(L, obj_tostring); lua_setfield(L, -2, "__tostring");
+
+    lua_newtable(L);
+    lua_pushcfunction(L, actor_get_ctrl_rot); lua_setfield(L, -2, "GetControlRotation");
+    lua_pushcfunction(L, actor_set_ctrl_rot); lua_setfield(L, -2, "SetControlRotation");
+    lua_pushcfunction(L, pc_get_pawn);        lua_setfield(L, -2, "K2_GetPawn");
+    lua_pushcfunction(L, pc_get_pawn);        lua_setfield(L, -2, "GetControlledPawn");
+    lua_pushcfunction(L, actor_get_loc);      lua_setfield(L, -2, "K2_GetActorLocation");
+    lua_pushcfunction(L, actor_get_loc);      lua_setfield(L, -2, "GetActorLocation");
+    lua_pushcfunction(L, actor_is_alive);     lua_setfield(L, -2, "IsValid");
+    lua_setfield(L, -2, "__index");
+
+    lua_pop(L, 1);
+}
+
+void bindings_register(lua_State* L) {
+    register_actor_mt(L);
+    register_pc_mt(L);
+
+    lua_newtable(L);
+    lua_pushcfunction(L, l_slua_isvalid);    lua_setfield(L, -2, "isValid");
+    lua_pushcfunction(L, l_slua_loadobject); lua_setfield(L, -2, "loadObject");
+    lua_pushcfunction(L, l_slua_array);      lua_setfield(L, -2, "Array");
     lua_setglobal(L, "slua");
 
     lua_newtable(L);
-    lua_pushcfunction(L, l_gpd_pc);
-    lua_setfield(L, -2, "GetPlayerController");
+    lua_pushcfunction(L, l_gpd_pc);    lua_setfield(L, -2, "GetPlayerController");
+    lua_pushcfunction(L, l_get_world); lua_setfield(L, -2, "GetWorld");
     lua_setglobal(L, "slua_GameFrontendHUD");
 
     lua_register(L, "import", l_import);
 
     lua_newtable(L);
-    lua_pushcfunction(L, l_game_isvalid);   lua_setfield(L, -2, "IsValid");
-    lua_pushcfunction(L, l_stub_false);     lua_setfield(L, -2, "IsClassOf");
-    lua_pushcfunction(L, l_game_get_all);   lua_setfield(L, -2, "GetAllPlayerPawns");
+    lua_pushcfunction(L, l_game_isvalid); lua_setfield(L, -2, "IsValid");
+    lua_pushcfunction(L, l_stub_false);   lua_setfield(L, -2, "IsClassOf");
+    lua_pushcfunction(L, l_game_get_all); lua_setfield(L, -2, "GetAllPlayerPawns");
     lua_setglobal(L, "CGame");
 
     lua_newtable(L);
-    lua_pushcfunction(L, l_game_isvalid);   lua_setfield(L, -2, "IsValid");
-    lua_pushcfunction(L, l_stub_false);     lua_setfield(L, -2, "IsClassOf");
-    lua_pushcfunction(L, l_game_get_all);   lua_setfield(L, -2, "GetAllPlayerPawns");
+    lua_pushcfunction(L, l_game_isvalid); lua_setfield(L, -2, "IsValid");
+    lua_pushcfunction(L, l_stub_false);   lua_setfield(L, -2, "IsClassOf");
+    lua_pushcfunction(L, l_game_get_all); lua_setfield(L, -2, "GetAllPlayerPawns");
     lua_setglobal(L, "Game");
 
     lua_newtable(L);
