@@ -4,19 +4,20 @@
 #include "types.h"
 #include "widgets.h"
 #include "menu.h"
+#include "nyxlog.h"
 #include "payload.h"
-#include <os/log.h>
 #include <dispatch/dispatch.h>
 
 // ══════════════════════════════════════════════════════════════════
-// Externals (from other translation units)
+// Externals from other TUs
 // ══════════════════════════════════════════════════════════════════
 extern void bindings_register(lua_State* L);
 extern void widgets_create_uiwindow(void);
 extern void sdk_init(void);
+extern int  sdk_check_ready(void);
 
 // ══════════════════════════════════════════════════════════════════
-// Globals
+// State
 // ══════════════════════════════════════════════════════════════════
 static lua_State*       g_L = NULL;
 static dispatch_queue_t g_lua_queue = NULL;
@@ -30,132 +31,109 @@ static void run_script(void);
 static void schedule_retry(void);
 
 // ══════════════════════════════════════════════════════════════════
-// SDK availability check
-// ══════════════════════════════════════════════════════════════════
-static int sdk_is_ready(void) {
-    // Simple heuristic: check if GObjects was populated
-    // (sdk_init returns void; we just verify the executable has been
-    //  running long enough and no early failures occurred)
-    extern int sdk_check_ready(void);
-    return sdk_check_ready();
-}
-
-// ══════════════════════════════════════════════════════════════════
-// Script execution
+// Main initialization flow
 // ══════════════════════════════════════════════════════════════════
 static void run_script(void) {
-    os_log(OS_LOG_DEFAULT, "[ModeA] run_script start (attempt %d)", g_init_attempts + 1);
     g_init_attempts++;
+    NyxLog("run_script start (attempt %d)", g_init_attempts);
 
-    // 1. Verify SDK is accessible
-    if (!sdk_is_ready()) {
-        os_log(OS_LOG_DEFAULT, "[ModeA] SDK not ready yet");
+    // ── 1. Verify SDK ──
+    if (!sdk_check_ready()) {
+        NyxLog("SDK not ready yet");
         if (g_init_attempts < MAX_INIT_ATTEMPTS) {
             schedule_retry();
         } else {
-            os_log(OS_LOG_DEFAULT, "[ModeA] giving up after %d attempts", MAX_INIT_ATTEMPTS);
+            NyxLog("giving up after %d attempts", MAX_INIT_ATTEMPTS);
         }
         return;
     }
-    os_log(OS_LOG_DEFAULT, "[ModeA] SDK ready");
+    NyxLog("SDK ready");
 
-    // 2. Initialize SDK globals (idempotent)
+    // ── 2. Init SDK globals ──
     sdk_init();
-    os_log(OS_LOG_DEFAULT, "[ModeA] SDK initialized");
+    NyxLog("SDK globals bound");
 
-    // 3. Create Lua state
+    // ── 3. Create Lua state ──
     lua_State* L = luaL_newstate();
     if (!L) {
-        os_log(OS_LOG_DEFAULT, "[ModeA] luaL_newstate FAILED");
+        NyxLog("luaL_newstate FAILED");
         return;
     }
     luaL_openlibs(L);
-    os_log(OS_LOG_DEFAULT, "[ModeA] lua_State created (L=%p)", L);
+    NyxLog("lua_State = %p", L);
 
-    // 4. Register our APIs
-    os_log(OS_LOG_DEFAULT, "[ModeA] registering types");
+    // ── 4. Register APIs ──
     types_register(L);
+    NyxLog("types registered");
 
-    os_log(OS_LOG_DEFAULT, "[ModeA] registering widgets");
     widgets_register(L);
+    NyxLog("widgets registered");
 
-    os_log(OS_LOG_DEFAULT, "[ModeA] registering bindings");
     bindings_register(L);
+    NyxLog("bindings registered");
 
-    // 5. Create overlay window
-    os_log(OS_LOG_DEFAULT, "[ModeA] creating overlay window");
+    // ── 5. Overlay window ──
     widgets_create_uiwindow();
+    NyxLog("overlay window created");
 
-    // 6. Execute the embedded script
-    os_log(OS_LOG_DEFAULT, "[ModeA] executing script (%u bytes)", script_lua_len);
+    // ── 6. Execute script ──
+    NyxLog("executing script (%u bytes)", script_lua_len);
     int rc = luaL_dostring(L, (const char*)script_lua);
     if (rc != LUA_OK) {
         const char* err = lua_tostring(L, -1);
-        os_log(OS_LOG_DEFAULT, "[ModeA] SCRIPT ERROR: %{public}s",
-               err ? err : "(nil)");
+        NyxLog("SCRIPT ERROR: %s", err ? err : "(nil)");
         lua_close(L);
         return;
     }
-    os_log(OS_LOG_DEFAULT, "[ModeA] script loaded OK");
+    NyxLog("script loaded OK");
 
-    // 7. Store reference and notify menu
+    // ── 7. Boot ──
     g_L = L;
     menu_on_lua_state_ready(L);
 
-    // 8. Create the menu UI (FAB + panel + ESP timer)
-    os_log(OS_LOG_DEFAULT, "[ModeA] creating menu");
     menu_create(L);
-
-    os_log(OS_LOG_DEFAULT, "[ModeA] initialization complete");
+    NyxLog("initialization complete ✓");
 }
 
-// ══════════════════════════════════════════════════════════════════
-// Retry scheduling
-// ══════════════════════════════════════════════════════════════════
 static void schedule_retry(void) {
-    int delay = 5 + g_init_attempts * 3;  // 8s, 11s, 14s, 17s...
-    os_log(OS_LOG_DEFAULT, "[ModeA] retry in %d seconds", delay);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_SEC),
+    int delay = 5 + g_init_attempts * 3;
+    NyxLog("retry in %d s", delay);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay * NSEC_PER_SEC),
                    g_lua_queue, ^{
-        @autoreleasepool {
-            run_script();
-        }
+        @autoreleasepool { run_script(); }
     });
 }
 
 // ══════════════════════════════════════════════════════════════════
-// Constructor — runs when dylib loads
+// Constructor
 // ══════════════════════════════════════════════════════════════════
 __attribute__((constructor))
 static void nyx_init(void) {
-    os_log(OS_LOG_DEFAULT, "══════════════════════════════════════");
-    os_log(OS_LOG_DEFAULT, "  NyxAimbot Mode A — dylib loaded");
-    os_log(OS_LOG_DEFAULT, "  script size: %u bytes", script_lua_len);
-    os_log(OS_LOG_DEFAULT, "══════════════════════════════════════");
+    // Logging must be ready before anything else
+    NyxLogInit();
 
-    // Create dedicated serial queue for all Lua work
+    // Optional: set webhook (uncomment + paste URL from webhook.site)
+    // NyxLogSetWebhook("https://webhook.site/YOUR-UUID-HERE");
+
+    NyxLog("══════════════════════════════════════");
+    NyxLog("  NyxAimbot Mode A — dylib loaded");
+    NyxLog("  script size: %u bytes", script_lua_len);
+    NyxLog("══════════════════════════════════════");
+
     g_lua_queue = dispatch_queue_create("nyx.lua.main", DISPATCH_QUEUE_SERIAL);
 
-    // Wait 20s for game to fully boot before touching anything.
-    // PUBG loads a lot at startup; too early = crashes.
-    os_log(OS_LOG_DEFAULT, "[ModeA] waiting 20s for game boot...");
+    NyxLog("waiting 20s for game boot...");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
                    g_lua_queue, ^{
-        @autoreleasepool {
-            run_script();
-        }
+        @autoreleasepool { run_script(); }
     });
 }
 
 // ══════════════════════════════════════════════════════════════════
-// Destructor (optional cleanup — most dylibs just leak on unload)
+// Destructor
 // ══════════════════════════════════════════════════════════════════
 __attribute__((destructor))
 static void nyx_cleanup(void) {
-    os_log(OS_LOG_DEFAULT, "[ModeA] dylib unloading");
-    if (g_L) {
-        // Don't actually close the lua state — it might be referenced
-        // by widgets/overlay that are still alive. Just null it.
-        g_L = NULL;
-    }
+    NyxLog("dylib unloading");
+    g_L = NULL;
 }
