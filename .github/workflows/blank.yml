@@ -21,19 +21,36 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y make git curl clang libssl-dev libplist-dev libxml2-dev zip xz-utils xxd
+          sudo apt-get install -y \
+            git make curl wget unzip \
+            libssl-dev libplist-dev libxml2-dev \
+            libtinfo6 libncurses6 \
+            xz-utils zip fakeroot xxd \
+            clang lld build-essential
 
-      - name: Install ldid
+      - name: Install ldid from source
         run: |
-          /home/linuxbrew/.linuxbrew/bin/brew install ldid-procursus
-          sudo ln -sf /home/linuxbrew/.linuxbrew/bin/ldid /usr/local/bin/ldid
-          command -v ldid
+          git clone --depth 1 https://github.com/ProcursusTeam/ldid /tmp/ldid-src
+          cd /tmp/ldid-src
+          make CXX=clang++ CC=clang
+          sudo cp ldid /usr/local/bin/ldid
+          sudo chmod +x /usr/local/bin/ldid
+          ldid -h | head -3
+
+      - name: Debug tools
+        run: |
+          for cmd in git curl make clang ld ldid unzip xxd dpkg fakeroot; do
+            printf "%-10s " "$cmd:"; command -v "$cmd" || echo MISSING
+          done
 
       - name: Install Theos
         run: |
           rm -rf "$THEOS"
           bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
-          ls "$THEOS/toolchain" "$THEOS/sdks"
+          echo "== toolchain =="
+          ls "$THEOS/toolchain" || true
+          echo "== sdks =="
+          ls "$THEOS/sdks" || true
           echo "$THEOS/bin" >> "$GITHUB_PATH"
 
       - name: Generate payload.h
@@ -42,8 +59,6 @@ jobs:
           xxd -i script.lua > src/payload.h
           sed -i 's/lua_script_lua/script_lua/g' src/payload.h
           head -3 src/payload.h
-          echo "== size =="
-          wc -c src/payload.h
 
       - name: Build Tweak
         run: |
@@ -55,9 +70,7 @@ jobs:
         run: |
           DYLIB=$(find .theos/obj -name "NyxAimbot.dylib" | head -1)
           if [ -z "$DYLIB" ]; then
-            echo "No dylib found!"
-            find .theos -name "*.dylib"
-            exit 1
+            echo "No dylib found!"; find .theos -name "*.dylib"; exit 1
           fi
           echo "Found: $DYLIB"
           if [ -f entitlements.plist ]; then
@@ -68,7 +81,6 @@ jobs:
           mkdir -p out
           cp "$DYLIB" out/NyxAimbot.dylib
           file out/NyxAimbot.dylib
-          ls -la out/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
