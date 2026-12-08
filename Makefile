@@ -1,6 +1,6 @@
 # ==================================================================
 # Mode A — NyxAimbot for PUBG Mobile
-# Cross-compiles iOS arm64 dylib on Linux using zig + ld64.lld.
+# Full Lua 5.4.6 build — every .c file, no skips.
 # ==================================================================
 
 SHELL       := /bin/bash
@@ -19,20 +19,22 @@ LD64  ?= /tmp/lld-ext/ld64.lld
 ZIG ?= $(shell command -v zig 2>/dev/null)
 
 # ══════════════════════════════════════════════════════════════════
-# Lua sources — auto-discovered via wildcard.
-# Skips standalone interpreter (lua.c) and compiler (luac.c).
-# This avoids the "load.c vs loadlib.c" class of errors.
+# ALL Lua .c files — zero skips.
+# lua.c and luac.c both have main() → renamed via -Dmain=... to avoid
+# collision with the game's main binary.
 # ══════════════════════════════════════════════════════════════════
-LUA_ALL   := $(notdir $(wildcard $(LUA)/src/*.c))
-LUA_SKIP  := lua.c luac.c onelua.c
-LUA_SRCS  := $(basename $(filter-out $(LUA_SKIP),$(LUA_ALL)))
+LUA_ALL_SRCS  := $(basename $(notdir $(wildcard $(LUA)/src/*.c)))
 
-# Sanity check: Lua must be present
-ifeq ($(strip $(LUA_SRCS)),)
-  $(error Lua sources not found at $(LUA)/src — run 'make setup-lua' first)
+ifeq ($(strip $(LUA_ALL_SRCS)),)
+  LUA_ALL_SRCS := _NEED_SETUP_LUA_
 endif
 
-LUA_OBJS  := $(addprefix $(WORK)/lua_,$(addsuffix .o,$(LUA_SRCS)))
+LUA_REAL_SRCS := $(filter-out _NEED_SETUP_LUA_,$(LUA_ALL_SRCS))
+LUA_OBJS      := $(addprefix $(WORK)/lua_,$(addsuffix .o,$(LUA_REAL_SRCS)))
+
+# Files with main() — override -Dmain
+LUA_MAIN_FILES := lua luac onelua
+LUA_MAIN_OBJS  := $(addprefix $(WORK)/lua_,$(addsuffix .o,$(LUA_MAIN_FILES)))
 
 PROJ_C    := ue types widgets bindings main
 PROJ_MM   := overlay
@@ -40,34 +42,38 @@ PROJ_OBJS := $(addprefix $(WORK)/,$(addsuffix .o,$(PROJ_C) $(PROJ_MM)))
 
 ALL_OBJS  := $(LUA_OBJS) $(PROJ_OBJS)
 
-CFLAGS := -target aarch64-ios \
-          -isysroot $(SDK) \
-          -isystem $(SDK)/usr/include \
-          -F$(SDK)/System/Library/Frameworks \
-          -O2 -fno-objc-arc -fvisibility=hidden \
-          -I$(SRC) -I$(LUA)/src \
-          -x objective-c -c
+# Common flags
+BASE_CFLAGS := -target aarch64-ios \
+               -isysroot $(SDK) \
+               -isystem $(SDK)/usr/include \
+               -F$(SDK)/System/Library/Frameworks \
+               -O2 -fvisibility=hidden \
+               -I$(SRC) -I$(LUA)/src \
+               -x objective-c
+
+CFLAGS      := $(BASE_CFLAGS) -fno-objc-arc -c
+CFLAGS_MAIN := $(BASE_CFLAGS) -fno-objc-arc -c \
+               -Dmain=lua_standalone_main \
+               -Dlua_main=lua_standalone_lua_main \
+               -Dluac_main=lua_standalone_luac_main
 
 LD_ENV := /tmp/lld-ext/env.sh
 
-.PHONY: all clean setup check \
-        setup-zig setup-sdk setup-lld setup-lua info
+.PHONY: all clean setup check info \
+        setup-zig setup-sdk setup-lld setup-lua
 
 all: $(OUT)
 
 # ==================================================================
-# Info — print discovered Lua sources (useful for debugging)
-# ==================================================================
 info:
-	@echo "Lua sources ($(words $(LUA_SRCS)) files):"
-	@echo "  $(LUA_SRCS)"
+	@echo "Lua sources ($(words $(LUA_REAL_SRCS)) files, 0 skipped):"
+	@echo "  $(LUA_REAL_SRCS)"
 	@echo ""
+	@echo "Lua main() files (renamed): $(LUA_MAIN_FILES)"
 	@echo "Project C:  $(PROJ_C)"
 	@echo "Project MM: $(PROJ_MM)"
 	@echo "Total objects: $(words $(ALL_OBJS))"
 
-# ==================================================================
-# Setup
 # ==================================================================
 setup-zig:
 	@if [ -z "$(ZIG)" ] || [ ! -x "$(ZIG)" ]; then \
@@ -103,17 +109,13 @@ setup-lld:
 	        rm -rf /tmp/lld-ext /tmp/lld-*.deb /tmp/libllvm*.deb; \
 	        mkdir -p /tmp/lld-ext; \
 	        cd /tmp; \
-	        LLD_PKG=""; \
 	        for pkg in lld-19 lld-18 lld-17 lld-16 lld; do \
-	            if apt-get download "$$pkg" >/dev/null 2>&1; then \
-	                LLD_PKG=$$pkg; echo "  lld: $$pkg"; break; \
-	            fi; \
+	            apt-get download "$$pkg" >/dev/null 2>&1 && \
+	                { echo "  lld: $$pkg"; break; }; \
 	        done; \
-	        LLVM_PKG=""; \
 	        for pkg in libllvm19 libllvm18 libllvm17 libllvm16 libllvm; do \
-	            if apt-get download "$$pkg" >/dev/null 2>&1; then \
-	                LLVM_PKG=$$pkg; echo "  llvm: $$pkg"; break; \
-	            fi; \
+	            apt-get download "$$pkg" >/dev/null 2>&1 && \
+	                { echo "  llvm: $$pkg"; break; }; \
 	        done; \
 	        for f in /tmp/lld-*.deb /tmp/libllvm*.deb; do \
 	            [ -f "$$f" ] && dpkg-deb -x "$$f" /tmp/lld-ext; \
@@ -125,17 +127,14 @@ setup-lld:
 	        [ -n "$$LLD_BIN" ] || { echo "ERROR: no lld binary"; exit 1; }; \
 	        LD64_BIN="$${LLD_BIN%/*}/ld64.lld"; \
 	        ln -sf "$$LLD_BIN" "$$LD64_BIN"; \
-	        echo "  dispatcher: $$LD64_BIN -> $$LLD_BIN"; \
 	    fi; \
 	    LLVM_LIB=$$(find /tmp/lld-ext /usr/lib -name "libLLVM*.so*" 2>/dev/null | head -1); \
 	    if [ -n "$$LLVM_LIB" ]; then \
-	        echo "  libLLVM: $$LLVM_LIB"; \
 	        mkdir -p "$$(dirname $(LD_ENV))"; \
 	        echo "export LD_LIBRARY_PATH=\"$${LLVM_LIB%/*}:\$$LD_LIBRARY_PATH\"" > $(LD_ENV); \
 	    fi; \
 	    mkdir -p "$$(dirname "$(LD64)")"; \
 	    ln -sf "$$LD64_BIN" "$(LD64)"; \
-	    echo "  linked: $(LD64) -> $$LD64_BIN"; \
 	fi
 	@echo "[check] ld64.lld: $(LD64)"
 	@if [ -f $(LD_ENV) ]; then . $(LD_ENV); fi; \
@@ -150,7 +149,7 @@ setup-lua:
 	        tar xzf lua.tgz -C /tmp/ || \
 	        { echo "ERROR: Lua download failed"; exit 1; }; \
 	fi
-	@test -d "$(LUA)" || { echo "ERROR: Lua missing"; exit 1; }
+	@test -d "$(LUA)/src" || { echo "ERROR: Lua src missing"; exit 1; }
 	@echo "[check] Lua: $(LUA) ($$(ls $(LUA)/src/*.c | wc -l) .c files)"
 
 setup: setup-zig setup-sdk setup-lld setup-lua
@@ -164,13 +163,12 @@ check: setup
 	@printf "  zig       : "; $(ZIG) version
 	@printf "  SDK       : "; [ -d "$(SDK)" ] && echo "$(SDK)" || echo "MISSING"
 	@printf "  ld64.lld  : "; [ -x "$(LD64)" ] && echo "$(LD64)" || echo "MISSING"
-	@printf "  Lua       : "; [ -d "$(LUA)" ] && echo "$(LUA) ($$(ls $(LUA)/src/*.c | wc -l) files)" || echo "MISSING"
-	@printf "  Lua objs  : "; echo "$(words $(LUA_SRCS)) discovered"
+	@printf "  Lua       : "; [ -d "$(LUA)" ] && echo "$(LUA)" || echo "MISSING"
+	@printf "  Lua objs  : "; echo "$(words $(LUA_REAL_SRCS)) files, 0 skipped"
+	@printf "  Lua main  : "; echo "$(LUA_MAIN_FILES) (renamed at compile)"
 	@printf "  script.lua: "; [ -f "$(HERE)/script.lua" ] && echo "$$(wc -c < $(HERE)/script.lua) bytes" || echo "MISSING"
 	@echo ""
 
-# ==================================================================
-# Generated payload.h
 # ==================================================================
 $(SRC)/payload.h: $(HERE)/script.lua
 	@mkdir -p $(SRC)
@@ -184,7 +182,16 @@ $(WORK):
 	@mkdir -p $(WORK)
 
 # ==================================================================
-# Compile — Lua (auto-matched from wildcard)
+# Compile — Lua main() files (renamed)
+# ==================================================================
+$(LUA_MAIN_OBJS): $(WORK)/lua_%.o: $(LUA)/src/%.c | setup-zig setup-sdk setup-lua $(WORK)
+	@printf "[cc] lua_%-14s " "$*.c (main→lua_standalone_main)"
+	@$(ZIG) cc $(CFLAGS_MAIN) $< -o $@ 2>$(WORK)/lua_$*.err \
+	    || { printf "FAILED\n"; head -25 $(WORK)/lua_$*.err; exit 1; }
+	@printf "ok\n"
+
+# ==================================================================
+# Compile — all other Lua files
 # ==================================================================
 $(WORK)/lua_%.o: $(LUA)/src/%.c | setup-zig setup-sdk setup-lua $(WORK)
 	@printf "[cc] lua_%-14s " "$*.c"
@@ -218,6 +225,10 @@ $(OUT): $(ALL_OBJS) | setup-lld
 	@echo "═══════════════════════════════════════════════════════════"
 	@echo " LINK   $(notdir $@)  [$(words $(ALL_OBJS)) objects]"
 	@echo "═══════════════════════════════════════════════════════════"
+	@if [ "$(words $(LUA_REAL_SRCS))" -lt 30 ]; then \
+	    echo "ERROR: only $(words $(LUA_REAL_SRCS)) Lua sources — expected 33"; \
+	    exit 1; \
+	fi
 	@rm -f $@
 	@if [ -f $(LD_ENV) ]; then . $(LD_ENV); fi; \
 	 "$(LD64)" -dylib -arch arm64 -platform_version ios 14.0 16.5 \
