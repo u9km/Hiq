@@ -10,6 +10,8 @@
 #include <type_traits>
 #include <vector>
 
+#define NYX_API __attribute__((visibility("default"))) __attribute__((used))
+
 // ══════════════════════════════════════════════════════════════════
 // Verified Game Virtual Addresses (IDA 0x10... — paired with dyld slide)
 // ══════════════════════════════════════════════════════════════════
@@ -558,29 +560,29 @@ namespace SDK {
 }
 
 // ══════════════════════════════════════════════════════════════════
-// Public C ABI
+// Public C ABI (Exported for main.mm & LuaJIT FFI)
 // ══════════════════════════════════════════════════════════════════
 extern "C" {
 
-    void sdk_set_screen_size(float width, float height) {
+    NYX_API void sdk_set_screen_size(float width, float height) {
         if (std::isfinite(width) && std::isfinite(height) && width > 50.0f && height > 50.0f) {
             g_screen_w = width;
             g_screen_h = height;
         }
     }
 
-    void sdk_get_screen_size(float* outW, float* outH) {
+    NYX_API void sdk_get_screen_size(float* outW, float* outH) {
         if (outW) *outW = g_screen_w;
         if (outH) *outH = g_screen_h;
     }
 
-    void sdk_init(void) {
+    NYX_API void sdk_init(void) {
         g_cached_pc = nullptr;
         reset_class_cache();
         refresh_globals();
     }
 
-    int sdk_check_ready(void) {
+    NYX_API int sdk_check_ready(void) {
         refresh_globals();
         if (!SDK::UObject::GUObjectArray || !SDK::FName::GNames) return 0;
         int32_t num = SDK::UObject::GetGlobalObjects().Num();
@@ -588,12 +590,12 @@ extern "C" {
         return 1;
     }
 
-    void* sdk_get_world(void) {
+    NYX_API void* sdk_get_world(void) {
         refresh_globals();
         return g_world;
     }
 
-    void* sdk_get_local_controller(void) {
+    NYX_API void* sdk_get_local_controller(void) {
         if (!sdk_check_ready()) {
             g_cached_pc = nullptr;
             return nullptr;
@@ -644,7 +646,7 @@ extern "C" {
         return nullptr;
     }
 
-    void* sdk_get_local_pawn(void) {
+    NYX_API void* sdk_get_local_pawn(void) {
         auto* pc = static_cast<SDK::APlayerController*>(sdk_get_local_controller());
         if (!pc) return nullptr;
 
@@ -656,7 +658,7 @@ extern "C" {
         return nullptr;
     }
 
-    int sdk_get_all_players(void** outArray, int maxCount) {
+    NYX_API int sdk_get_all_players(void** outArray, int maxCount) {
         if (!outArray || maxCount <= 0) return 0;
         if (!sdk_check_ready()) return 0;
 
@@ -695,7 +697,7 @@ extern "C" {
         return count;
     }
 
-    void sdk_get_actor_location(void* actor, float out[3]) {
+    NYX_API void sdk_get_actor_location(void* actor, float out[3]) {
         out[0] = out[1] = out[2] = 0.0f;
         if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(actor))) return;
 
@@ -716,7 +718,7 @@ extern "C" {
         }
     }
 
-    int sdk_get_camera_pov(float locOut[3], float rotOut[3], float* fovOut) {
+    NYX_API int sdk_get_camera_pov(float locOut[3], float rotOut[3], float* fovOut) {
         if (locOut) { locOut[0] = locOut[1] = locOut[2] = 0.0f; }
         if (rotOut) { rotOut[0] = rotOut[1] = rotOut[2] = 0.0f; }
         if (fovOut) { *fovOut = 80.0f; }
@@ -733,7 +735,7 @@ extern "C" {
         return 1;
     }
 
-    int sdk_world_to_screen(const float world[3], float screenOut[2]) {
+    NYX_API int sdk_world_to_screen(const float world[3], float screenOut[2]) {
         screenOut[0] = screenOut[1] = 0.0f;
         if (!world || !std::isfinite(world[0]) || !std::isfinite(world[1]) || !std::isfinite(world[2])) {
             return 0;
@@ -782,7 +784,7 @@ extern "C" {
                 sy_px >= -100.0f && sy_px <= g_screen_h + 100.0f) ? 1 : 0;
     }
 
-    void sdk_get_actor_name(void* actor, char* outBuf, int bufSize) {
+    NYX_API void sdk_get_actor_name(void* actor, char* outBuf, int bufSize) {
         if (!outBuf || bufSize <= 0) return;
         outBuf[0] = '\0';
         if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(actor))) return;
@@ -794,7 +796,7 @@ extern "C" {
         }
     }
 
-    void sdk_get_control_rotation(void* pawn, float out[3]) {
+    NYX_API void sdk_get_control_rotation(void* pawn, float out[3]) {
         out[0] = out[1] = out[2] = 0.0f;
         if (auto* pc = static_cast<SDK::APlayerController*>(sdk_get_local_controller())) {
             SDK::FRotator rot{};
@@ -823,7 +825,7 @@ extern "C" {
         }
     }
 
-    void sdk_set_control_rotation(void* pawn, float pitch, float yaw, float roll) {
+    NYX_API void sdk_set_control_rotation(void* pawn, float pitch, float yaw, float roll) {
         if (!std::isfinite(pitch) || !std::isfinite(yaw) || !std::isfinite(roll)) return;
 
         if (auto* pc = static_cast<SDK::APlayerController*>(sdk_get_local_controller())) {
@@ -845,7 +847,7 @@ extern "C" {
         ctrl->ControlRotation.Roll  = roll;
     }
 
-    void* sdk_get_player_state(void* pawn) {
+    NYX_API void* sdk_get_player_state(void* pawn) {
         if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pawn))) return nullptr;
         auto* p = static_cast<SDK::APawn*>(pawn);
         uintptr_t ps_addr = 0;
@@ -856,7 +858,7 @@ extern "C" {
         return nullptr;
     }
 
-    int sdk_is_alive(void* pawn) {
+    NYX_API int sdk_is_alive(void* pawn) {
         if (!is_valid_uobject_ptr(reinterpret_cast<uintptr_t>(pawn))) return 0;
         int32_t idx = -1;
         if (!safe_read(reinterpret_cast<uintptr_t>(&static_cast<SDK::UObject*>(pawn)->InternalIndex), idx) ||
