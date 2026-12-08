@@ -1,4 +1,3 @@
-#include "lua.hpp"
 #import <UIKit/UIKit.h>
 #include "widgets.h"
 #include <os/log.h>
