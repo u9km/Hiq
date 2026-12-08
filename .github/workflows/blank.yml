@@ -1,4 +1,4 @@
-name: Build NYXRuntime
+name: Build NYXRuntime (Linux Fast)
 
 on:
   push:
@@ -10,11 +10,12 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  THEOS: /tmp/theos
   TWEAK_NAME: NYXRuntime
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -27,13 +28,43 @@ jobs:
           test -f sdk.zip || (echo "Missing sdk.zip" && exit 1)
           ls -lh src/main.mm src/sdk_impl.c src/SDK_NYX.hpp sdk.zip
 
-      - name: Setup Theos on Linux
-        uses: waruhachi/theos-action@v2.6.6
+      - name: Install Linux Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential fakeroot git perl unzip xz-utils libtinfo5 libio-compress-lzma-perl curl python3
+
+      - name: Cache Theos Toolchain
+        uses: actions/cache@v4
         with:
-          theos-src: 'theos/theos'
-          theos-branch: 'master'
-          sdks-src: 'theos/sdks'
-          sdks-branch: 'master'
+          path: /tmp/theos
+          key: theos-linux-ios-v1
+
+      - name: Setup Theos, Linux Toolchain & iOS SDKs
+        run: |
+          if [ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ]; then
+            rm -rf "$THEOS" /tmp/tc /tmp/theos-sdks
+            git clone --depth=1 --recursive https://github.com/theos/theos.git "$THEOS"
+
+            mkdir -p "$THEOS/sdks" "$THEOS/toolchain/linux/iphone" "$THEOS/include" "$THEOS/lib" "$THEOS/lib/iphone/rootless"
+
+            git clone --depth=1 https://github.com/theos/sdks.git /tmp/theos-sdks
+            cp -R /tmp/theos-sdks/*.sdk "$THEOS/sdks/"
+            rm -rf /tmp/theos-sdks
+
+            curl -fsSL "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma" -o /tmp/tc.tar.lzma
+            mkdir -p /tmp/tc
+            tar --lzma -xf /tmp/tc.tar.lzma -C /tmp/tc
+            if [ -d /tmp/tc/ios-arm64e-clang-toolchain ]; then
+              cp -a /tmp/tc/ios-arm64e-clang-toolchain/. "$THEOS/toolchain/linux/iphone/"
+            else
+              cp -a /tmp/tc/. "$THEOS/toolchain/linux/iphone/"
+            fi
+            rm -rf /tmp/tc /tmp/tc.tar.lzma
+          fi
+
+          if [ ! -f "$THEOS/include/substrate.h" ] && [ ! -f "$THEOS/vendor/include/substrate.h" ]; then
+            printf '#pragma once\n#ifdef __cplusplus\nextern "C" {\n#endif\nvoid MSHookFunction(void *symbol, void *replace, void **result);\n#ifdef __cplusplus\n}\n#endif\n' > "$THEOS/include/substrate.h"
+          fi
 
       - name: Extract PUBGM Headers and Auto-Fix Prefix
         run: |
@@ -64,8 +95,13 @@ jobs:
           DYLIB=$(find .theos/obj -type f -name "NYXRuntime.dylib" | head -n 1)
           test -n "$DYLIB" || (echo "Dylib not built" && exit 1)
           cp "$DYLIB" dist/NYXRuntime.dylib
-          LDID_BIN=$(command -v ldid || find "${THEOS:-$HOME/theos}" -type f -name "ldid" | head -n 1)
-          if [ -n "$LDID_BIN" ]; then "$LDID_BIN" -S dist/NYXRuntime.dylib; fi
+          if [ -x "$THEOS/toolchain/linux/iphone/bin/strip" ]; then
+            "$THEOS/toolchain/linux/iphone/bin/strip" -x dist/NYXRuntime.dylib || true
+          fi
+          LDID_BIN=$(find "$THEOS" -type f -name "ldid" -executable | head -n 1)
+          if [ -n "$LDID_BIN" ]; then
+            "$LDID_BIN" -S dist/NYXRuntime.dylib
+          fi
           cp packages/*.deb dist/ 2>/dev/null || true
           ls -lh dist/
 
