@@ -1,130 +1,128 @@
-name: Build NyxAimbot (Ubuntu)
+name: Build NyxAimbot (Mode A)
 
 on:
   push:
     branches: [main, master]
+  pull_request:
   workflow_dispatch:
-
-env:
-  THEOS: ${{ github.workspace }}/theos
 
 jobs:
   build:
-    name: Build on Ubuntu
+    name: Build Mode A on Ubuntu
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
     steps:
-      - name: Checkout repo
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            git make curl wget unzip equivs \
-            libssl-dev libplist-dev libxml2-dev libxml2-utils \
-            libtinfo6 libncurses6 \
-            xz-utils zip fakeroot xxd \
-            clang lld build-essential
+      # ---------- setup ----------
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
-      - name: Satisfy libxml2 dependency check
+      - name: Install system tools
         run: |
-          if ! dpkg -s libxml2 >/dev/null 2>&1; then
-            echo "=== libxml2 not registered in dpkg, creating stub ==="
-            cd /tmp
-            cat > libxml2.control << 'EOF'
-          Section: misc
-          Priority: optional
-          Standards-Version: 3.9.2
-          Package: libxml2
-          Version: 2.9.14+stub1
-          Maintainer: Stub <noreply@localhost>
-          Description: stub to satisfy install-theos dependency check
-          EOF
-            equivs-build libxml2.control
-            sudo dpkg -i libxml2_2.9.14+stub1_all.deb
-          fi
-          dpkg -s libxml2 | grep Status
+          sudo apt-get update -q
+          sudo apt-get install -y -q \
+            make git curl wget xxd dpkg-dev \
+            build-essential libssl-dev
 
-      - name: Install ldid from source
-        run: |
-          git clone --depth 1 https://github.com/ProcursusTeam/ldid /tmp/ldid-src
-          cd /tmp/ldid-src
-          make CXX=clang++ CC=clang
-          sudo cp ldid /usr/local/bin/ldid
-          sudo chmod +x /usr/local/bin/ldid
-          ldid -h | head -3
+      # ---------- caches ----------
+      - name: Cache SDK
+        uses: actions/cache@v4
+        id: sdk-cache
+        with:
+          path: /tmp/theos-sdks
+          key: theos-sdk-ios16.5-v1
 
-      - name: Debug tools
-        run: |
-          for cmd in git curl make clang ld ldid unzip xxd dpkg fakeroot; do
-            printf "%-10s " "$cmd:"; command -v "$cmd" || echo MISSING
-          done
-          echo "== OS =="
-          cat /etc/os-release | head -3
+      - name: Cache ld64.lld
+        uses: actions/cache@v4
+        id: lld-cache
+        with:
+          path: /tmp/lld-ext
+          key: lld-ext-v1
 
-      - name: Install Theos
-        run: |
-          rm -rf "$THEOS"
-          bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
-          echo "== toolchain =="
-          ls "$THEOS/toolchain" || true
-          echo "== sdks =="
-          ls "$THEOS/sdks" || true
-          echo "$THEOS/bin" >> "$GITHUB_PATH"
+      - name: Cache Lua source
+        uses: actions/cache@v4
+        id: lua-cache
+        with:
+          path: /tmp/lua-5.4.6
+          key: lua-5.4.6-v1
 
-      - name: Find lua script
-        id: findlua
-        run: |
-          SRC=$(find . -maxdepth 3 -name "*.lua" -not -path "./.git/*" | head -1)
-          if [ -z "$SRC" ]; then
-            echo "::error::No .lua file found in repo!"
-            find . -type f -not -path "./.git/*" | head -20
-            exit 1
-          fi
-          echo "Found: $SRC"
-          echo "src=$SRC" >> "$GITHUB_OUTPUT"
+      - name: Cache zig binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            ~/.local/lib/python3.11/site-packages/ziglang
+          key: zig-0.13.0-v1
 
-      - name: Generate payload.h
-        run: |
-          mkdir -p src
-          xxd -i "${{ steps.findlua.outputs.src }}" > src/payload.h
-          sed -i -E 's/unsigned char [a-zA-Z0-9_]+\[\]/unsigned char script_lua[]/g' src/payload.h
-          sed -i -E 's/unsigned int [a-zA-Z0-9_]+_len/unsigned int script_lua_len/g' src/payload.h
-          head -3 src/payload.h
-          echo "== size =="
-          wc -c src/payload.h
+      # ---------- verify toolchain ----------
+      - name: Verify toolchain
+        run: make check
 
-      - name: Build Tweak
-        run: |
-          export PATH="$THEOS/toolchain/linux/iphone/bin:$THEOS/bin:$PATH"
-          make clean || true
-          make FINALPACKAGE=1
+      # ---------- build ----------
+      - name: Build
+        run: make -j$(nproc)
 
-      - name: Locate and Sign dylib
+      # ---------- verify output ----------
+      - name: Verify dylib
         run: |
-          DYLIB=$(find .theos/obj -type f -name "NyxAimbot.dylib" -not -path "*.dSYM/*" | head -1)
-          if [ -z "$DYLIB" ]; then
-            echo "No real dylib found!"
-            find .theos/obj -type f -name "*.dylib" -not -path "*.dSYM/*"
-            exit 1
-          fi
-          echo "Found: $DYLIB"
+          set -e
+          DYLIB=MeemoApp_vA1.dylib
+          test -f "$DYLIB" || { echo "ERROR: $DYLIB not found"; exit 1; }
+
+          echo "=== file ==="
           file "$DYLIB"
-          if [ -f entitlements.plist ]; then
-            ldid -Sentitlements.plist "$DYLIB"
-          else
-            ldid -S "$DYLIB"
-          fi
-          mkdir -p out
-          cp "$DYLIB" out/NyxAimbot.dylib
-          file out/NyxAimbot.dylib
-          ls -la out/
+          echo ""
+          echo "=== size ==="
+          ls -la "$DYLIB"
+          echo ""
 
+          # Mach-O header validation
+          python3 - <<'EOF'
+          import struct
+          with open('MeemoApp_vA1.dylib','rb') as f:
+              data = f.read()
+
+          magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags = \
+              struct.unpack('<IiiIIII', data[:28])
+
+          print(f'  magic      = 0x{magic:08x}  (expect 0xfeedfacf)')
+          print(f'  cputype    = 0x{cputype:08x}  (expect 0x0100000c = arm64)')
+          print(f'  filetype   = {filetype}  (expect 6 = MH_DYLIB)')
+          print(f'  ncmds      = {ncmds}')
+          print(f'  flags      = 0x{flags:08x}')
+          print(f'  total size = {len(data)} bytes')
+
+          assert magic == 0xfeedfacf,        f'not Mach-O 64-bit: 0x{magic:08x}'
+          assert cputype == 0x0100000c,      f'not arm64: 0x{cputype:08x}'
+          assert filetype == 6,              f'not dylib: {filetype}'
+          assert len(data) > 50000,          'output too small (link likely failed)'
+
+          # LC_CODE_SIGNATURE check (cmd=0x1d)
+          pos = 32
+          found_sig = False
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack('<II', data[pos:pos+8])
+              if cmd == 0x1d:
+                  found_sig = True
+                  break
+              pos += cmdsize
+          assert found_sig, 'LC_CODE_SIGNATURE missing (adhoc sign failed)'
+          print('  LC_CODE_SIGNATURE present ✓')
+
+          print('')
+          print('✓ valid arm64 Mach-O dylib with ad-hoc signature')
+          EOF
+
+      # ---------- upload ----------
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NyxAimbot-dylib
-          path: out/NyxAimbot.dylib
+          name: NyxAimbot-ModeA-dylib
+          path: MeemoApp_vA1.dylib
           if-no-files-found: error
+          retention-days: 30
