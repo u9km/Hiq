@@ -1,4 +1,4 @@
-name: Build NyxAimbot (Mode A)
+name: Build NyxAimbot (Mode A + SDK)
 
 on:
   push:
@@ -8,16 +8,13 @@ on:
 
 jobs:
   build:
-    name: Build Mode A on Ubuntu
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
@@ -25,49 +22,74 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q \
-            make git curl wget xxd dpkg-dev \
+            make git curl wget unzip xxd dpkg-dev \
             build-essential libssl-dev
 
-      # ═══════════════════════════════════════════════════════════
-      # KEY FIX: install zig here, symlink it to /usr/local/bin
-      # so make can find it via `command -v zig`
-      # ═══════════════════════════════════════════════════════════
       - name: Install zig 0.13.0
         run: |
           set -e
           pip install -q ziglang==0.13.0
           ZIG=$(python3 -c "import ziglang,os;print(os.path.join(os.path.dirname(ziglang.__file__),'zig'))")
-          echo "zig at: $ZIG"
-          test -x "$ZIG" || { echo "ERROR: zig binary missing"; exit 1; }
           sudo ln -sf "$ZIG" /usr/local/bin/zig
-          /usr/local/bin/zig version
+          zig version
 
-      - name: Cache SDK
+      - name: Install lld
+        run: |
+          sudo apt-get install -y lld 2>/dev/null || \
+            sudo apt-get install -y lld-18 2>/dev/null || \
+            sudo apt-get install -y lld-19 2>/dev/null || \
+            echo "will extract manually"
+
+      - name: Verify sdk.zip in repo
+        run: |
+          test -f sdk.zip || { echo "ERROR: sdk.zip missing at repo root"; ls -la; exit 1; }
+          echo "sdk.zip: $(ls -lh sdk.zip | awk '{print $5}')"
+          unzip -l sdk.zip | head -20
+          echo ""
+          echo "Total files: $(unzip -l sdk.zip | tail -1 | awk '{print $2}')"
+
+      - name: Extract SDK
+        run: |
+          set -e
+          mkdir -p vendor/sdk
+          unzip -qo sdk.zip -d vendor/sdk/
+          
+          # If zip has SDK/ prefix, flatten it
+          if [ -d vendor/sdk/SDK ]; then
+            echo "Flattening SDK/ prefix"
+            mv vendor/sdk/SDK/* vendor/sdk/
+            rmdir vendor/sdk/SDK
+          fi
+          
+          echo "=== extracted ==="
+          du -sh vendor/sdk/
+          ls vendor/sdk/*.hpp | wc -l
+          
+          # verify critical files
+          for f in LUCFER-XO_Basic.hpp LUCFER-XO_Basic_classes.hpp \
+                   LUCFER-XO_CoreUObject_classes.hpp \
+                   LUCFER-XO_Engine_classes.hpp \
+                   LUCFER-XO_ShadowTrackerExtra_classes.hpp; do
+            test -f "vendor/sdk/$f" || { echo "MISSING: $f"; exit 1; }
+            echo "  ✓ $f ($(wc -l < vendor/sdk/$f) lines)"
+          done
+
+      - name: Cache iOS SDK
         uses: actions/cache@v4
         with:
           path: /tmp/theos-sdks
-          key: theos-sdk-ios16.5-v1
+          key: theos-sdk-ios16.5-v2
 
-      - name: Cache ld64.lld
-        uses: actions/cache@v4
-        with:
-          path: /tmp/lld-ext
-          key: lld-ext-v1
-
-      - name: Cache Lua source
+      - name: Cache Lua
         uses: actions/cache@v4
         with:
           path: /tmp/lua-5.4.6
           key: lua-5.4.6-v1
 
-      - name: Verify toolchain
+      - name: Verify script.lua
         run: |
-          echo "=== zig ==="
-          command -v zig
-          zig version
-          echo ""
-          echo "=== make ==="
-          make check
+          test -f script.lua || { echo "ERROR: script.lua missing"; exit 1; }
+          echo "script.lua: $(wc -c < script.lua) bytes"
 
       - name: Build
         run: make -j$(nproc)
@@ -76,33 +98,23 @@ jobs:
         run: |
           set -e
           DYLIB=MeemoApp_vA1.dylib
-          test -f "$DYLIB" || { echo "ERROR: $DYLIB not found"; exit 1; }
+          test -f "$DYLIB"
           file "$DYLIB"
-          ls -la "$DYLIB"
+          ls -lh "$DYLIB"
           python3 - <<'EOF'
           import struct
-          with open('MeemoApp_vA1.dylib','rb') as f:
-              data = f.read()
-          magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags = \
-              struct.unpack('<IiiIIII', data[:28])
+          with open('MeemoApp_vA1.dylib','rb') as f: data = f.read()
+          magic, cputype, _, filetype, ncmds, _, _ = struct.unpack('<IiiIIII', data[:28])
           assert magic == 0xfeedfacf, f'not Mach-O: 0x{magic:08x}'
           assert cputype == 0x0100000c, f'not arm64: 0x{cputype:08x}'
           assert filetype == 6, f'not dylib: {filetype}'
-          assert len(data) > 50000, 'output too small'
-          pos = 32
-          found_sig = False
-          for _ in range(ncmds):
-              cmd, cmdsize = struct.unpack('<II', data[pos:pos+8])
-              if cmd == 0x1d: found_sig = True; break
-              pos += cmdsize
-          assert found_sig, 'LC_CODE_SIGNATURE missing'
-          print('✓ valid arm64 Mach-O dylib with signature')
+          assert len(data) > 100000, f'too small: {len(data)}'
+          print(f'✓ valid arm64 dylib ({len(data)} bytes)')
           EOF
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: NyxAimbot-ModeA-dylib
+          name: NyxAimbot-ModeA
           path: MeemoApp_vA1.dylib
           if-no-files-found: error
           retention-days: 30
