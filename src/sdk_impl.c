@@ -734,7 +734,7 @@ extern "C" {
     }
 
     int sdk_world_to_screen(const float world[3], float screenOut[2]) {
-        screenOut[0] = screenOut[1] = -9999.0f;
+        screenOut[0] = screenOut[1] = 0.0f;
         if (!world || !std::isfinite(world[0]) || !std::isfinite(world[1]) || !std::isfinite(world[2])) {
             return 0;
         }
