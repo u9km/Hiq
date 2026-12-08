@@ -7,14 +7,13 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14          # ← label معياري، arm64، مدعوم في كل الحسابات
+    runs-on: macos-15          # ← بدّل من macos-14
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Verify runner
         run: |
-          uname -a
           uname -m
           xcodebuild -version
 
@@ -29,7 +28,6 @@ jobs:
           mkdir -p $THEOS/sdks
           curl -L https://github.com/theos/sdks/archive/refs/heads/master.tar.gz | tar xz -C /tmp
           mv /tmp/sdks-master/* $THEOS/sdks/ 2>/dev/null || true
-          ls $THEOS/sdks/
           echo "THEOS=$THEOS" >> $GITHUB_ENV
           echo "$THEOS/bin" >> $GITHUB_PATH
 
