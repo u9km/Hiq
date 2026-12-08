@@ -22,11 +22,30 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            git make curl wget unzip \
-            libssl-dev libplist-dev libxml2-dev \
+            git make curl wget unzip equivs \
+            libssl-dev libplist-dev libxml2-dev libxml2-utils \
             libtinfo6 libncurses6 \
             xz-utils zip fakeroot xxd \
             clang lld build-essential
+
+      - name: Satisfy libxml2 dependency check
+        run: |
+          if ! dpkg -s libxml2 >/dev/null 2>&1; then
+            echo "=== libxml2 not registered in dpkg, creating stub ==="
+            cd /tmp
+            cat > libxml2.control << 'EOF'
+          Section: misc
+          Priority: optional
+          Standards-Version: 3.9.2
+          Package: libxml2
+          Version: 2.9.14+stub1
+          Maintainer: Stub <noreply@localhost>
+          Description: stub to satisfy install-theos dependency check
+          EOF
+            equivs-build libxml2.control
+            sudo dpkg -i libxml2_2.9.14+stub1_all.deb
+          fi
+          dpkg -s libxml2 | grep Status
 
       - name: Install ldid from source
         run: |
@@ -42,6 +61,8 @@ jobs:
           for cmd in git curl make clang ld ldid unzip xxd dpkg fakeroot; do
             printf "%-10s " "$cmd:"; command -v "$cmd" || echo MISSING
           done
+          echo "== OS =="
+          cat /etc/os-release | head -3
 
       - name: Install Theos
         run: |
@@ -59,6 +80,8 @@ jobs:
           xxd -i script.lua > src/payload.h
           sed -i 's/lua_script_lua/script_lua/g' src/payload.h
           head -3 src/payload.h
+          echo "== size =="
+          wc -c src/payload.h
 
       - name: Build Tweak
         run: |
@@ -70,7 +93,9 @@ jobs:
         run: |
           DYLIB=$(find .theos/obj -name "NyxAimbot.dylib" | head -1)
           if [ -z "$DYLIB" ]; then
-            echo "No dylib found!"; find .theos -name "*.dylib"; exit 1
+            echo "No dylib found!"
+            find .theos -name "*.dylib" 2>/dev/null
+            exit 1
           fi
           echo "Found: $DYLIB"
           if [ -f entitlements.plist ]; then
@@ -81,6 +106,7 @@ jobs:
           mkdir -p out
           cp "$DYLIB" out/NyxAimbot.dylib
           file out/NyxAimbot.dylib
+          ls -la out/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
