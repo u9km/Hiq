@@ -1,4 +1,4 @@
-// src/menu.mm — Native UIKit Floating Menu synced to script.lua (Objective-C++ / MRC)
+// src/menu.mm — Native UIKit Floating Menu synced to script.lua (60Hz / Objective-C++ MRC)
 #import <UIKit/UIKit.h>
 
 extern "C" {
@@ -6,6 +6,7 @@ extern "C" {
 #include "lauxlib.h"
 #include "menu.h"
 #include "nyxlog.h"
+void sdk_set_screen_size(float width, float height);
 }
 
 #include <atomic>
@@ -137,15 +138,16 @@ static void lua_call_path(lua_State* L, const char* path, bool verbose) {
 static void esp_tick(void) {
     if (g_L) {
         g_tick_div++;
-        lua_call_path(g_L, "__nyx_run_tickers", false);
 
-        // Smooth 30 FPS ESP position updates + full scan every ~0.35s
+        // 60Hz smooth ESP position & line tracking
         lua_call_path(g_L, "PlayerMapMarker.UpdateESPLight", false);
-        if ((g_tick_div % 10) == 0) {
+
+        // Full entity scan every ~0.32s (20 frames at 60Hz)
+        if ((g_tick_div % 20) == 0) {
             lua_call_path(g_L, "PlayerMapMarker.ScanAndUpdate", false);
         }
 
-        // Run Aimbot V2 loop continuously
+        // Aimbot V2 update at 60Hz
         lua_call_path(g_L, "AimTouch", false);
     }
     g_esp_busy.store(false, std::memory_order_release);
@@ -186,11 +188,20 @@ static void esp_tick(void) {
     return UIInterfaceOrientationMaskAll;
 }
 
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGSize sz = self.view.bounds.size;
+    if (sz.width > 50.0 && sz.height > 50.0) {
+        sdk_set_screen_size((float)sz.width, (float)sz.height);
+    }
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor clearColor];
 
     CGRect bounds = self.view.bounds;
+    sdk_set_screen_size((float)bounds.size.width, (float)bounds.size.height);
 
     _floatBtn = [[UIButton buttonWithType:UIButtonTypeCustom] retain];
     _floatBtn.frame = CGRectMake(bounds.size.width - 54.0, 90.0, 42.0, 42.0);
@@ -223,7 +234,7 @@ static void esp_tick(void) {
     [self.view addSubview:_panel];
 
     UILabel* title = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 10.0, pw - 54.0, 24.0)];
-    title.text = @"NYX — ESP & AIMBOT V2";
+    title.text = @"NYX — ESP & AIMBOT V2 (60Hz)";
     title.textColor = [UIColor colorWithRed:0.35 green:0.75 blue:1.0 alpha:1.0];
     title.font = [UIFont boldSystemFontOfSize:13.0];
     [_panel addSubview:title];
@@ -392,13 +403,11 @@ static void esp_tick(void) {
                 lua_call_path(g_L, on ? "PlayerMapMarker.Start" : "PlayerMapMarker.Stop", true);
             } else {
                 lua_set_bool(g_L, pathCopy.UTF8String, on);
-                // Keep Scope Knock/Bot synced with Hip Knock/Bot toggles
                 if ([pathCopy isEqualToString:@"XthrlenConfig.AimTouchHipIgKnock"]) {
                     lua_set_bool(g_L, "XthrlenConfig.AimTouchScopeIgKnock", on);
                 } else if ([pathCopy isEqualToString:@"XthrlenConfig.AimTouchHipIgBot"]) {
                     lua_set_bool(g_L, "XthrlenConfig.AimTouchScopeIgBot", on);
                 }
-                NyxLog("[Menu] %s = %d", pathCopy.UTF8String, on);
                 if ([pathCopy hasPrefix:@"PlayerMapMarker."]) {
                     lua_call_path(g_L, "PlayerMapMarker.ScanAndUpdate", false);
                 }
@@ -477,6 +486,8 @@ void menu_create(lua_State* L) {
                 win = [[NyxMenuWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
             }
 
+            sdk_set_screen_size((float)win.frame.size.width, (float)win.frame.size.height);
+
             win.windowLevel = UIWindowLevelAlert + 20.0;
             win.backgroundColor = [UIColor clearColor];
 
@@ -494,7 +505,6 @@ void menu_on_lua_state_ready(lua_State* L) {
     dispatch_async(nyx_lua_queue(), ^{
         g_L = L;
 
-        // Start ESP & VIP Bypass immediately once script.lua finishes loading
         lua_call_path(g_L, "StartBypass_VIP_v3", true);
         lua_call_path(g_L, "PlayerMapMarker.Start", true);
 
@@ -504,12 +514,12 @@ void menu_on_lua_state_ready(lua_State* L) {
             g_espTimer = nil;
         }
 
-        // 30 FPS smooth ESP + Aimbot V2 tick loop
+        // True 60Hz (16.67ms) ESP + Aimbot V2 loop
         g_espTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, nyx_lua_queue());
         dispatch_source_set_timer(g_espTimer,
-                                  dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC),
-                                  33 * NSEC_PER_MSEC,
-                                  8 * NSEC_PER_MSEC);
+                                  dispatch_time(DISPATCH_TIME_NOW, 16666667ULL),
+                                  16666667ULL,
+                                  2000000ULL);
         dispatch_source_set_event_handler(g_espTimer, ^{
             bool expected = false;
             if (g_esp_busy.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
