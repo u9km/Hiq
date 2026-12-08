@@ -18,10 +18,19 @@ LD64  ?= /tmp/lld-ext/ld64.lld
 
 ZIG ?= $(shell command -v zig 2>/dev/null)
 
-LUA_SRCS  := lapi lcode lctype ldebug ldo ldump lfunc lgc llex lmem load \
-             lobject lopcodes loslib lparser lstate lstring ltable ltablib \
-             ltm lundump lvm lzio lauxlib lbaselib ldblib liolib lmathlib \
-             lcorolib lstrlib lutf8lib linit
+# ══════════════════════════════════════════════════════════════════
+# Lua sources — auto-discovered via wildcard.
+# Skips standalone interpreter (lua.c) and compiler (luac.c).
+# This avoids the "load.c vs loadlib.c" class of errors.
+# ══════════════════════════════════════════════════════════════════
+LUA_ALL   := $(notdir $(wildcard $(LUA)/src/*.c))
+LUA_SKIP  := lua.c luac.c onelua.c
+LUA_SRCS  := $(basename $(filter-out $(LUA_SKIP),$(LUA_ALL)))
+
+# Sanity check: Lua must be present
+ifeq ($(strip $(LUA_SRCS)),)
+  $(error Lua sources not found at $(LUA)/src — run 'make setup-lua' first)
+endif
 
 LUA_OBJS  := $(addprefix $(WORK)/lua_,$(addsuffix .o,$(LUA_SRCS)))
 
@@ -39,14 +48,26 @@ CFLAGS := -target aarch64-ios \
           -I$(SRC) -I$(LUA)/src \
           -x objective-c -c
 
-# Env file populated by setup-lld for LD_LIBRARY_PATH
 LD_ENV := /tmp/lld-ext/env.sh
 
 .PHONY: all clean setup check \
-        setup-zig setup-sdk setup-lld setup-lua
+        setup-zig setup-sdk setup-lld setup-lua info
 
 all: $(OUT)
 
+# ==================================================================
+# Info — print discovered Lua sources (useful for debugging)
+# ==================================================================
+info:
+	@echo "Lua sources ($(words $(LUA_SRCS)) files):"
+	@echo "  $(LUA_SRCS)"
+	@echo ""
+	@echo "Project C:  $(PROJ_C)"
+	@echo "Project MM: $(PROJ_MM)"
+	@echo "Total objects: $(words $(ALL_OBJS))"
+
+# ==================================================================
+# Setup
 # ==================================================================
 setup-zig:
 	@if [ -z "$(ZIG)" ] || [ ! -x "$(ZIG)" ]; then \
@@ -67,23 +88,16 @@ setup-sdk:
 	@test -d "$(SDK)" || { echo "ERROR: SDK missing"; exit 1; }
 	@echo "[check] SDK: $(SDK)"
 
-# ══════════════════════════════════════════════════════════════════
-# 3-tier lld install: apt → manual+libllvm → manual+dispatcher
-# ══════════════════════════════════════════════════════════════════
 setup-lld:
 	@rm -f $(LD_ENV)
 	@if ! { [ -f $(LD_ENV) ] && . $(LD_ENV) && "$(LD64)" --version >/dev/null 2>&1; }; then \
 	    echo "[setup] installing lld"; \
-	    \
-	    # ── Tier 1: apt install (auto-resolves libLLVM dep) ── \
 	    APT_OK=""; \
 	    for pkg in lld lld-19 lld-18 lld-17 lld-16; do \
 	        if sudo apt-get install -y -q "$$pkg" >/dev/null 2>&1; then \
 	            APT_OK=$$pkg; echo "  apt: $$pkg installed"; break; \
 	        fi; \
 	    done; \
-	    \
-	    # ── Tier 2: manual extract lld + libllvm + set LD_LIBRARY_PATH ── \
 	    if [ -z "$$APT_OK" ]; then \
 	        echo "  apt unavailable, extracting manually"; \
 	        rm -rf /tmp/lld-ext /tmp/lld-*.deb /tmp/libllvm*.deb; \
@@ -105,25 +119,20 @@ setup-lld:
 	            [ -f "$$f" ] && dpkg-deb -x "$$f" /tmp/lld-ext; \
 	        done; \
 	    fi; \
-	    \
-	    # ── Locate ld64.lld (system or extracted) ── \
 	    LD64_BIN=$$(find /usr/lib/llvm-*/bin /tmp/lld-ext -name "ld64.lld" 2>/dev/null | head -1); \
 	    if [ -z "$$LD64_BIN" ]; then \
 	        LLD_BIN=$$(find /usr/lib/llvm-*/bin /tmp/lld-ext -name "lld" -type f 2>/dev/null | head -1); \
-	        [ -n "$$LLD_BIN" ] || { echo "ERROR: no lld binary found anywhere"; exit 1; }; \
+	        [ -n "$$LLD_BIN" ] || { echo "ERROR: no lld binary"; exit 1; }; \
 	        LD64_BIN="$${LLD_BIN%/*}/ld64.lld"; \
 	        ln -sf "$$LLD_BIN" "$$LD64_BIN"; \
 	        echo "  dispatcher: $$LD64_BIN -> $$LLD_BIN"; \
 	    fi; \
-	    \
-	    # ── Prepare libLLVM path ── \
 	    LLVM_LIB=$$(find /tmp/lld-ext /usr/lib -name "libLLVM*.so*" 2>/dev/null | head -1); \
 	    if [ -n "$$LLVM_LIB" ]; then \
 	        echo "  libLLVM: $$LLVM_LIB"; \
 	        mkdir -p "$$(dirname $(LD_ENV))"; \
 	        echo "export LD_LIBRARY_PATH=\"$${LLVM_LIB%/*}:\$$LD_LIBRARY_PATH\"" > $(LD_ENV); \
 	    fi; \
-	    \
 	    mkdir -p "$$(dirname "$(LD64)")"; \
 	    ln -sf "$$LD64_BIN" "$(LD64)"; \
 	    echo "  linked: $(LD64) -> $$LD64_BIN"; \
@@ -131,7 +140,7 @@ setup-lld:
 	@echo "[check] ld64.lld: $(LD64)"
 	@if [ -f $(LD_ENV) ]; then . $(LD_ENV); fi; \
 	 "$(LD64)" --version 2>&1 | head -1 || \
-	 { echo "ERROR: ld64.lld still broken"; exit 1; }
+	 { echo "ERROR: ld64.lld broken"; exit 1; }
 
 setup-lua:
 	@if [ ! -d "$(LUA)" ]; then \
@@ -142,7 +151,7 @@ setup-lua:
 	        { echo "ERROR: Lua download failed"; exit 1; }; \
 	fi
 	@test -d "$(LUA)" || { echo "ERROR: Lua missing"; exit 1; }
-	@echo "[check] Lua: $(LUA)"
+	@echo "[check] Lua: $(LUA) ($$(ls $(LUA)/src/*.c | wc -l) .c files)"
 
 setup: setup-zig setup-sdk setup-lld setup-lua
 	@echo "[setup] all tools verified"
@@ -155,10 +164,14 @@ check: setup
 	@printf "  zig       : "; $(ZIG) version
 	@printf "  SDK       : "; [ -d "$(SDK)" ] && echo "$(SDK)" || echo "MISSING"
 	@printf "  ld64.lld  : "; [ -x "$(LD64)" ] && echo "$(LD64)" || echo "MISSING"
-	@printf "  Lua       : "; [ -d "$(LUA)" ] && echo "$(LUA)" || echo "MISSING"
+	@printf "  Lua       : "; [ -d "$(LUA)" ] && echo "$(LUA) ($$(ls $(LUA)/src/*.c | wc -l) files)" || echo "MISSING"
+	@printf "  Lua objs  : "; echo "$(words $(LUA_SRCS)) discovered"
 	@printf "  script.lua: "; [ -f "$(HERE)/script.lua" ] && echo "$$(wc -c < $(HERE)/script.lua) bytes" || echo "MISSING"
 	@echo ""
 
+# ==================================================================
+# Generated payload.h
+# ==================================================================
 $(SRC)/payload.h: $(HERE)/script.lua
 	@mkdir -p $(SRC)
 	@echo "[gen] payload.h from script.lua"
@@ -170,31 +183,40 @@ $(SRC)/payload.h: $(HERE)/script.lua
 $(WORK):
 	@mkdir -p $(WORK)
 
+# ==================================================================
+# Compile — Lua (auto-matched from wildcard)
+# ==================================================================
 $(WORK)/lua_%.o: $(LUA)/src/%.c | setup-zig setup-sdk setup-lua $(WORK)
 	@printf "[cc] lua_%-14s " "$*.c"
 	@$(ZIG) cc $(CFLAGS) $< -o $@ 2>$(WORK)/lua_$*.err \
 	    || { printf "FAILED\n"; head -25 $(WORK)/lua_$*.err; exit 1; }
 	@printf "ok\n"
 
+# ==================================================================
+# Compile — project C
+# ==================================================================
 $(WORK)/%.o: $(SRC)/%.c $(SRC)/payload.h | setup-zig setup-sdk setup-lua $(WORK)
 	@printf "[cc] %-16s " "$*.c"
 	@$(ZIG) cc $(CFLAGS) $< -o $@ 2>$(WORK)/$*.err \
 	    || { printf "FAILED\n"; head -40 $(WORK)/$*.err; exit 1; }
 	@printf "ok\n"
 
+# ==================================================================
+# Compile — project ObjC
+# ==================================================================
 $(WORK)/%.o: $(SRC)/%.mm $(SRC)/payload.h | setup-zig setup-sdk setup-lua $(WORK)
 	@printf "[cc] %-16s " "$*.mm"
 	@$(ZIG) cc $(CFLAGS) $< -o $@ 2>$(WORK)/$*.err \
 	    || { printf "FAILED\n"; head -40 $(WORK)/$*.err; exit 1; }
 	@printf "ok\n"
 
-# ══════════════════════════════════════════════════════════════════
-# Link — uses LD_LIBRARY_PATH env if extracted lld needs it
-# ══════════════════════════════════════════════════════════════════
+# ==================================================================
+# Link
+# ==================================================================
 $(OUT): $(ALL_OBJS) | setup-lld
 	@echo ""
 	@echo "═══════════════════════════════════════════════════════════"
-	@echo " LINK   $(notdir $@)"
+	@echo " LINK   $(notdir $@)  [$(words $(ALL_OBJS)) objects]"
 	@echo "═══════════════════════════════════════════════════════════"
 	@rm -f $@
 	@if [ -f $(LD_ENV) ]; then . $(LD_ENV); fi; \
